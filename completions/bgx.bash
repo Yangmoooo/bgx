@@ -45,7 +45,8 @@ _bgx_complete() {
         want_names=1; candidates=(-h --help)
         ((has_force)) || candidates+=(--force)
         ;;
-      restart|rename|info|log)
+      restart) want_names=1; candidates=(-h --help) ;;
+      rename|info|log)
         ((count == 0)) && want_names=1
         candidates=(-h --help)
         if [[ $cmd == log ]]; then

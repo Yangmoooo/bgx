@@ -104,7 +104,8 @@ class CompletionTest(unittest.TestCase):
         self.make_runs()
         cases = [(("stop", "w"), {"web", "worker"}),
                  (("restart", "w"), {"web", "worker"}),
-                 (("restart", "web", "w"), set()),
+                 (("restart", "web", "w"), {"worker"}),
+                 (("restart", "web", "worker", "w"), set()),
                  (("info", "W"), {"Web"}),
                  (("rename", "w"), {"web", "worker"}),
                  (("rename", "web", "w"), set()),

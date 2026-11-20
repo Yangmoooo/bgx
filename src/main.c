@@ -31,11 +31,12 @@ static const struct {
      "the previous record and log, even if the new command fails to start.\n"
      "The command inherits the current directory and environment.\n"
      "Output is logged; terminal input is disabled.\n", {"s"}},
-    [CMD_RESTART] = {"restart", "restart NAME", "Stop a run and start its recorded command again.",
+    [CMD_RESTART] = {"restart", "restart NAME [NAME...]", "Restart recorded commands under the same names.",
      "Keep the name, command, and working directory; inherit the current environment.\n"
      "Check the directory before stopping. A stop failure prevents a new launch.\n"
      "Replace the old log when starting the new run; a launch failure does not restore it.\n"
-     "Print the name on success. Stale, unknown, and invalid records are refused.\n", {NULL}},
+     "Print each successful name. Stale, unknown, and invalid records are refused.\n"
+     "Process names in order, continuing after errors; any failure makes the command exit nonzero.\n", {NULL}},
     [CMD_STOP] = {"stop", "stop {NAME [NAME...] | --all}", "Stop background commands and their process groups.",
      "Send TERM, wait up to 5 seconds, then KILL if needed. Keep records and logs.\n"
      "--all selects all recorded names in the current state directory; do not combine it with names.\n"
@@ -181,7 +182,7 @@ static int parse_arguments(int argc, char **argv, Arguments *out, Error *err) {
         out->new_name = argv[3];
         return valid_name(out->name, err) || valid_name(out->new_name, err) ? -1 : 0;
     }
-    bool multiple = command == CMD_STOP || command == CMD_REMOVE;
+    bool multiple = command == CMD_RESTART || command == CMD_STOP || command == CMD_REMOVE;
     if (multiple) { out->names_argc = argc - 2; out->names_argv = argv + 2; }
     bool needs_name = command == CMD_RESTART || command == CMD_STOP || command == CMD_INFO ||
                       command == CMD_REMOVE || command == CMD_LOG;
@@ -209,6 +210,10 @@ static int parse_arguments(int argc, char **argv, Arguments *out, Error *err) {
         else if (!needs_name || (out->name && !multiple)) return fail(err, "unexpected argument: %s", arg);
         else {
             if (valid_name(arg, err)) return -1;
+            if (command == CMD_RESTART) {
+                for (int j = 2; j < i; ++j)
+                    if (!strcmp(argv[j], arg)) return fail(err, "duplicate task name: %s", arg);
+            }
             out->name = arg;
         }
     }
@@ -356,9 +361,8 @@ static int remove_locked(Store *s, const char *name, Record *record, Error *err)
 }
 
 static int restart_locked(Store *s, const char *name, Record *record, Error *err) {
-    /* This invocation performs only one restart. Change its directory before
-       stopping anything; start_locked then captures it normally. The store has
-       already resolved relative paths and opened its directory descriptors. */
+    /* Enter each run's absolute directory before stopping it. The batch's
+       store was opened relative to the invocation directory before any chdir. */
     if (chdir(record->cwd)) return syserr(err, "enter recorded working directory");
     if (stop_locked(s, name, record, err)) return -1;
     bgx_test_point("restart_stopped");
@@ -528,45 +532,41 @@ static int info_instance(const char *name, Error *err) {
     return rc;
 }
 
-static int mutate_instance(Command command, const char *name, bool force,
-                           int program_argc, char **program_argv, Error *err) {
-    Store s;
+static int mutate_name(Store *s, const Arguments *args, const char *name, Error *err) {
+    Command command = args->command;
     int rc = -1, lock = -1;
-    int opened = store_open(&s, command != CMD_RESTART, err);
-    if (opened < 0) goto done;
-    if (opened == 1) { fail(err, "instance not found"); goto done; }
-    if (store_open_locks(&s, err)) goto done;
     bool automatic = command == CMD_START && !name;
     char generated[30];
     for (unsigned tries = 0; tries < 100; ++tries) {
         if (automatic) {
-            if (generate_name(program_argv[0], generated, err)) goto done;
+            if (generate_name(args->program_argv[0], generated, err)) goto done;
             if (tries == 0 && bgx_test_fault("name_collision"))
                 memcpy(generated + strlen(generated) - 4, "0000", 4);
             name = generated;
         }
         bgx_test_point("before_name_lock");
-        lock = store_lock(&s, name, err);
+        lock = store_lock(s, name, err);
         if (lock < 0) goto done;
         if (!automatic) break;
-        int occupied = store_exists(&s, name, err);
+        int occupied = store_exists(s, name, err);
         if (occupied < 0) goto done;
         if (!occupied) break;
         close(lock);
         lock = -1;
     }
     if (lock < 0) { fail(err, "could not allocate an unused name"); goto done; }
-    if (command == CMD_REMOVE && force) {
-        rc = store_remove(&s, name, err);
+    if (command == CMD_REMOVE && args->force) {
+        rc = store_remove(s, name, err);
     } else {
         Record record;
-        int loaded = store_load(&s, name, &record, err);
+        int loaded = store_load(s, name, &record, err);
         if (loaded < 0) rc = -1;
-        else if (command == CMD_START) rc = start_locked(&s, name, &record, program_argc, program_argv, err);
+        else if (command == CMD_START)
+            rc = start_locked(s, name, &record, args->program_argc, args->program_argv, err);
         else if (loaded == 1) fail(err, "instance not found");
-        else if (command == CMD_RESTART) rc = restart_locked(&s, name, &record, err);
-        else if (command == CMD_STOP) rc = stop_locked(&s, name, &record, err);
-        else if (command == CMD_REMOVE) rc = remove_locked(&s, name, &record, err);
+        else if (command == CMD_RESTART) rc = restart_locked(s, name, &record, err);
+        else if (command == CMD_STOP) rc = stop_locked(s, name, &record, err);
+        else if (command == CMD_REMOVE) rc = remove_locked(s, name, &record, err);
         record_free(&record);
     }
     if (!rc && (command == CMD_START || command == CMD_RESTART)) {
@@ -580,22 +580,36 @@ static int mutate_instance(Command command, const char *name, bool force,
 done:
     if (rc) report_error(name, err);
     if (lock >= 0) close(lock);
-    store_close(&s);
     return rc;
 }
 
-static int mutate_names(const Arguments *args) {
-    bool failed = false;
+static int mutate_instances(const Arguments *args) {
     if (args->force)
         fputs("bgx: --force deletes records and logs only; no processes will be stopped; old processes may still be running.\n", stderr);
-    for (int i = 0; i < args->names_argc; ++i) {
-        const char *name = args->names_argv[i];
-        if (!strcmp(name, "--force")) continue;
+    Store s;
+    Error open_error = {0};
+    int opened = store_open(&s, args->command != CMD_RESTART, &open_error);
+    if (opened == 1) fail(&open_error, "instance not found");
+    if (!opened) opened = store_open_locks(&s, &open_error);
+
+    bool failed = false;
+    int count = args->command == CMD_START ? 1 : args->names_argc;
+    for (int i = 0; i < count; ++i) {
+        const char *name = args->command == CMD_START ? args->name : args->names_argv[i];
+        if (args->force && !strcmp(name, "--force")) continue;
         Error detail = {0};
-        if (mutate_instance(args->command, name, args->force, 0, NULL, &detail)) {
+        if (opened) {
+            report_error(name, &open_error);
+            failed = true;
+        } else if (mutate_name(&s, args, name, &detail)) {
             failed = true;
         }
+        if (args->command == CMD_RESTART && process_launch_interrupted()) {
+            failed = true;
+            break;
+        }
     }
+    store_close(&s);
     return failed ? 1 : 0;
 }
 
@@ -832,14 +846,12 @@ int main(int argc, char **argv) {
         rc = log_instance(args.name, args.has_tail ? &args.tail_lines : NULL, args.follow, &err);
         break;
     case CMD_STOP:
-        if (!args.all) return mutate_names(&args);
+        if (!args.all) return mutate_instances(&args);
         rc = stop_all(&err);
         break;
-    case CMD_REMOVE: return mutate_names(&args);
     case CMD_RENAME: rc = rename_instance(args.name, args.new_name, &err); break;
-    case CMD_START: case CMD_RESTART:
-        return mutate_instance(args.command, args.name, args.force,
-                               args.program_argc, args.program_argv, &err) ? 1 : 0;
+    case CMD_START: case CMD_RESTART: case CMD_REMOVE:
+        return mutate_instances(&args);
     default: return 2; /* Help and invalid commands are handled before execution. */
     }
     if (rc) report_error(args.name, &err);

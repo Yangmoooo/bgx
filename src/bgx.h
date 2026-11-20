@@ -90,6 +90,8 @@ typedef enum { LAUNCH_OK, LAUNCH_FAILED, LAUNCH_UNCERTAIN } LaunchResult;
 typedef int (*ReleaseGuard)(void *context, const Identity *identity, Error *err);
 LaunchResult process_start(char *const argv[], int logfd, ReleaseGuard guard, void *guard_context,
                            Identity *out, Error *err);
+/* Whether the last launch handled an interrupt while the handshake was active. */
+bool process_launch_interrupted(void);
 int process_abort_launch(const Identity *id, Error *err);
 Status process_inspect(const Identity *id, Error *err);
 int process_stop(const Identity *id, Error *err);

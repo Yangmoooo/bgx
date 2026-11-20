@@ -422,6 +422,28 @@ class BgxTest(unittest.TestCase):
         self.assertIn(b"instance not found", result.stderr)
         self.assertFalse(self.state.exists())
 
+    def test_batch_restart_preserves_working_directories_and_continues_after_error(self):
+        other = self.base / "other project"
+        other.mkdir()
+        code = "import os,time; print(os.getcwd(),flush=True); time.sleep(120)"
+        originals = {}
+        for name, cwd in [("worker", self.cwd), ("Worker", other)]:
+            self.cli("start", name, "--", sys.executable, "-c", code, cwd=cwd)
+            originals[name] = self.track(name)["process_identity"]
+            self.wait_log(os.fsencode(cwd), name)
+        self.cli("stop", "Worker")
+
+        result = self.cli("restart", "worker", "missing", "Worker", expect=1,
+                          cwd=self.base, env=dict(self.env, BGX_STATE_HOME="state"))
+        for name, cwd in [("worker", self.cwd), ("Worker", other)]:
+            current = self.track(name)
+            self.assertNotEqual(current["process_identity"], originals[name])
+            self.assertEqual(current["cwd"], str(cwd))
+            self.assertEqual(self.wait_log(os.fsencode(cwd), name), os.fsencode(cwd) + b"\n")
+        self.assertEqual(result.stdout, b"worker\nWorker\n")
+        self.assertEqual(result.stderr, b"bgx: missing: instance not found\n")
+        self.cli("stop", "worker", "Worker")
+
     def test_restart_directory_failure_leaves_running_process_and_log(self):
         original = self.start()
         before = (self.directory() / "meta.json").read_bytes()
@@ -472,7 +494,8 @@ class BgxTest(unittest.TestCase):
 
     def test_restart_rejects_unsafe_records_and_extra_arguments(self):
         original = self.start()
-        for args in [("restart",), ("restart", "web", "other"), ("restart", "web", "--all"),
+        for args in [("restart",), ("restart", "web", "web"), ("restart", "web", "bad.name"),
+                     ("restart", "web", "--all"),
                      ("restart", "--all"), ("restart", "web", "--", TRUE)]:
             self.cli(*args, expect=2)
         self.cli("restart", "web", "--help")
@@ -492,6 +515,29 @@ class BgxTest(unittest.TestCase):
             os.kill(original["process_identity"]["pid"], 0)
         self.save(original)
         self.cli("stop", "web")
+
+    @unittest.skipUnless(os.environ.get("BGX_FAULT_BIN"), "requires fault-test binary")
+    def test_batch_restart_stops_on_launch_interrupt(self):
+        self.start("one")
+        self.start("two")
+        before = self.record("two")
+        notice = self.base / "restart-gate"
+        child = subprocess.Popen(
+            [os.environ["BGX_FAULT_BIN"], "restart", "one", "two"],
+            env=dict(self.env, BGX_TEST_POINT="before_gate", BGX_TEST_NOTIFY=str(notice),
+                     BGX_TEST_FAULT="delay_before_stop"),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.followers.append(child)
+        self.wait_test_point(child, notice)
+        child.send_signal(signal.SIGTERM)
+        child.send_signal(signal.SIGCONT)
+        out, err = child.communicate(timeout=5)
+        self.assertEqual(child.returncode, 1, err)
+        self.assertEqual(out, b"")
+        self.assertIn(b"bgx: one: launch interrupted", err)
+        self.assertEqual(self.record("two"), before)
+        self.cli("stop", "two")
 
     @unittest.skipUnless(os.environ.get("BGX_FAULT_BIN"), "requires fault-test binary")
     def test_restart_stop_failure_keeps_old_process_and_log(self):
@@ -837,7 +883,7 @@ class BgxTest(unittest.TestCase):
             ("log", "web", "--follow=1"), ("log", "-f"), ("log", "--follow", "--tail", "1"),
             ("log", "web", "--tail", "1", "-f", "extra"),
             ("info",), ("info", "web", "extra"), ("info", "../escape"), ("info", "web", "--json"),
-            ("restart",), ("restart", "web", "extra"), ("restart", "web", "--", "true"),
+            ("restart",), ("restart", "web", "bad/name"), ("restart", "web", "--", "true"),
             ("replace", "web"), ("replace", "web", "--"), ("replace", "web", "--", ""),
             ("replace", "../escape", "--", "true"), ("replace", "web", "true"),
             ("forget", "web"),

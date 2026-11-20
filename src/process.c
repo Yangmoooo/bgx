@@ -34,6 +34,10 @@ enum { READY, SESSION, REDIRECT, EXECUTING, EXECUTE };
 
 static volatile sig_atomic_t interrupted;
 
+bool process_launch_interrupted(void) {
+    return interrupted != 0;
+}
+
 static void launch_signal(int signal_number) {
     interrupted = signal_number;
 }
