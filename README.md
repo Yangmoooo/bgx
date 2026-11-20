@@ -118,7 +118,7 @@ files. Neither method stops runs or removes their state directory.
 | --- | --- |
 | `bgx start [NAME] -- PROGRAM [ARGS...]` | Start a command and print its name |
 | `bgx restart NAME [NAME...]` | Restart recorded commands under the same names |
-| `bgx list` | Show names, status, PIDs, uptime, and commands |
+| `bgx list [--running]` | Show tasks and their status. Use `--running` to show only confirmed running tasks |
 | `bgx info NAME` | Show task details, launch diagnostics, and log paths |
 | `bgx log NAME [--tail N] [-f]` | Print all or the last N lines; `-f`/`--follow` streams new output |
 | `bgx stop NAME [NAME...]` | Stop runs, keeping their records and logs |
@@ -272,7 +272,9 @@ use `bgx start worker -- env MODE=prod PROGRAM`, or supply it again when calling
 - `stop` refuses `stale`/`unknown` tasks. It sends TERM to the process group, waits
   up to 5 seconds, then sends KILL and waits up to 2 more. Processes that leave
   the group are outside bgx's control; commands using `sudo` may need manual stopping.
-- `list` continues past invalid records, showing `unknown` and returning nonzero.
+- `list` continues past invalid records and returns nonzero. It shows invalid
+  records as `unknown` by default. With `--running`, it omits those rows and still
+  reports the errors on stderr.
   `info` is read-only and returns success for readable records regardless of status.
   Recorded PIDs are historical information, not proof of a live process.
 - `log -f` follows the opened log even after task exit or name replacement; run it

@@ -5,6 +5,10 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `list --running` shows only tasks confirmed to be running.
+
 ### Changed
 
 - `restart` accepts multiple task names and prints each successful restart.

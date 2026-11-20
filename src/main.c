@@ -45,8 +45,9 @@ static const struct {
     [CMD_RENAME] = {"rename", "rename OLD NEW", "Rename a run, keeping its process and log.",
      "The new name must be unused. The old name stops working after a successful rename.\n"
      "Running and exited runs can be renamed; stale, unknown, and invalid records are refused.\n", {NULL}},
-    [CMD_LIST] = {"list", "list", "List background commands and their status.",
-     "Show name, status, PID, uptime, and command.\n", {"ls"}},
+    [CMD_LIST] = {"list", "list [--running]", "List background commands and their status.",
+     "Show name, status, PID, uptime, and command.\n"
+     "--running shows only tasks confirmed to be running.\n", {"ls"}},
     [CMD_INFO] = {"info", "info NAME", "Show a task's record and current status.",
      "Show recorded process IDs, local start time, uptime, directory, command, and log path.\n"
      "Recorded IDs are historical metadata, not proof that a process is still running.\n"
@@ -124,7 +125,7 @@ static void report_error(const char *name, const Error *err) {
 
 typedef struct {
     Command command;
-    bool help, force, follow, dry_run, has_tail, all;
+    bool help, force, follow, dry_run, has_tail, all, running_only;
     Command help_command;
     const char *name;
     const char *new_name;
@@ -191,6 +192,7 @@ static int parse_arguments(int argc, char **argv, Arguments *out, Error *err) {
         bool *flag = NULL;
         if (command == CMD_REMOVE && !strcmp(arg, "--force")) flag = &out->force;
         else if (command == CMD_STOP && !strcmp(arg, "--all")) flag = &out->all;
+        else if (command == CMD_LIST && !strcmp(arg, "--running")) flag = &out->running_only;
         else if (command == CMD_PRUNE && !strcmp(arg, "--dry-run")) flag = &out->dry_run;
         else if (command == CMD_LOG && (!strcmp(arg, "-f") || !strcmp(arg, "--follow"))) flag = &out->follow;
         if (flag) {
@@ -766,7 +768,7 @@ static int prune_instances(bool dry_run, Error *err) {
     return 0;
 }
 
-static int list_instances(Error *err) {
+static int list_instances(bool running_only, Error *err) {
     Store s;
     int opened = store_open(&s, false, err);
     if (opened < 0) return -1;
@@ -782,13 +784,18 @@ static int list_instances(Error *err) {
         int loaded = store_load(&s, names[i], &task, &load_error);
         if (loaded == 1) continue; /* Concurrent preparation/removal. */
         if (loaded < 0) {
-            printf("%-24s %-9s %-8s %-14s %s\n", names[i], status_name(UNKNOWN), "-", "-", "-");
+            if (!running_only)
+                printf("%-24s %-9s %-8s %-14s %s\n", names[i], status_name(UNKNOWN), "-", "-", "-");
             report_error(names[i], &load_error);
             incomplete = true;
             continue;
         }
         Error inspect_error = {0};
         Status state = task_status(&task, &inspect_error);
+        if (running_only && state != RUNNING) {
+            record_free(&task);
+            continue;
+        }
         const Record *confirmed = &task;
         const char *const *argv = (const char *const *)task.argv;
         size_t argc = task.argc;
@@ -839,7 +846,7 @@ int main(int argc, char **argv) {
     int rc;
     switch (args.command) {
     case CMD_VERSION: printf("bgx %s\n", BGX_VERSION); return 0;
-    case CMD_LIST: rc = list_instances(&err); break;
+    case CMD_LIST: rc = list_instances(args.running_only, &err); break;
     case CMD_PRUNE: rc = prune_instances(args.dry_run, &err); break;
     case CMD_INFO: rc = info_instance(args.name, &err); break;
     case CMD_LOG:

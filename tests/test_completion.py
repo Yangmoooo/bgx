@@ -92,7 +92,9 @@ class CompletionTest(unittest.TestCase):
                  (("stop", "--all", "--a"), set()),
                  (("restart", "-"), {"-h", "--help"}),
                  (("prune", "--dry-run", "-"), {"-h", "--help"}),
-                 (("list", "-"), {"-h", "--help"}),
+                 (("list", "-"), {"-h", "--help", "--running"}),
+                 (("ls", "--r"), {"--running"}),
+                 (("list", "--running", "-"), {"-h", "--help"}),
                  (("ps", ""), set()), (("logs", ""), set())]
         for shell in self.shells:
             for args, expected in cases:

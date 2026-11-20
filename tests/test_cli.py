@@ -896,7 +896,9 @@ class BgxTest(unittest.TestCase):
                 self.cli(*args, expect=2)
 
     def test_empty_list_does_not_create_state(self):
-        self.assertIn(b"NAME", self.cli("ls").stdout)
+        default = self.cli("ls").stdout
+        self.assertIn(b"NAME", default)
+        self.assertEqual(self.cli("ls", "--running").stdout, default)
         self.assertFalse(self.state.exists())
 
     def test_argument_errors_explain_cause_and_show_local_usage(self):
@@ -911,6 +913,7 @@ class BgxTest(unittest.TestCase):
             (("stop",), "missing task name", "stop"),
             (("info", "web", "extra"), "unexpected argument: extra", "info"),
             (("ls", "extra"), "unexpected argument: extra", "list"),
+            (("ls", "--running", "--running"), "duplicate option: --running", "list"),
             (("version", "extra"), "unexpected argument: extra", "version"),
             (("start", "--"), "missing program after '--'", "start"),
             (("start", "web", "true"), "expected '--' before program", "start"),
@@ -977,6 +980,27 @@ class BgxTest(unittest.TestCase):
                 self.assertIn(b"bgx: bbb:", result.stderr)
                 self.assertIn(b"invalid", result.stderr)
                 self.assertEqual(meta.read_text(), contents)
+
+    def test_list_running_filters_by_status_and_preserves_read_errors(self):
+        self.start("live")
+        self.start("done")
+        self.cli("stop", "done")
+        original = self.start("unconfirmed")
+        for changes, expected_status in [
+            ({"launch": "pending"}, "unknown"),
+            ({"process_identity": dict(original["process_identity"], start_marker="wrong")}, "stale"),
+        ]:
+            with self.subTest(status=expected_status):
+                self.save(dict(original, **changes), "unconfirmed")
+                rows = [line.split()[:2] for line in self.cli("list").stdout.decode().splitlines()[1:]]
+                self.assertEqual(rows, [["done", "exited"], ["live", "running"],
+                                        ["unconfirmed", expected_status]])
+                rows = [line.split()[:2] for line in self.cli("list", "--running").stdout.decode().splitlines()[1:]]
+                self.assertEqual(rows, [["live", "running"]])
+        (self.directory("unconfirmed") / "meta.json").write_text("{broken")
+        result = self.cli("ls", "--running", expect=1)
+        self.assertIn(b"bgx: unconfirmed:", result.stderr)
+        self.assertEqual([line.split()[:2] for line in result.stdout.splitlines()[1:]], [[b"live", b"running"]])
 
     def test_info_shows_recorded_fields_and_local_time(self):
         self.cli("start", "Web", "--", "/bin/sleep", "120")

@@ -3,7 +3,7 @@ _bgx_complete() {
   local IFS=$' \t\n'
   local cur=${COMP_WORDS[COMP_CWORD]} cmd=${COMP_WORDS[1]} word name rest candidate
   local i count=0 tail_value=0 has_tail=0 has_follow=0 has_force=0 has_dry_run=0
-  local selected=' ' want_names=0 header=1 has_all=0
+  local selected=' ' want_names=0 header=1 has_all=0 has_running=0
   local subcommands='start s restart stop rename list ls info log remove rm prune help version -h --help -V --version'
   local -a candidates
   COMPREPLY=()
@@ -27,6 +27,7 @@ _bgx_complete() {
         -f|--follow) has_follow=1 ;;
         --force) has_force=1 ;;
         --dry-run) has_dry_run=1 ;;
+        --running) has_running=1 ;;
         -*) return 0 ;;
         *) count=$((count + 1)); selected="$selected$word " ;;
       esac
@@ -58,7 +59,11 @@ _bgx_complete() {
         candidates=(-h --help)
         ((has_dry_run)) || candidates+=(--dry-run)
         ;;
-      list|ls|version|-V|--version) candidates=(-h --help) ;;
+      list|ls)
+        candidates=(-h --help)
+        ((has_running)) || candidates+=(--running)
+        ;;
+      version|-V|--version) candidates=(-h --help) ;;
     esac
     if ((want_names)) && [[ $cur != -* ]]; then
       # Names contain no whitespace. Keep rows even when list reports a damaged
