@@ -121,6 +121,7 @@ files. Neither method stops runs or removes their state directory.
 | `bgx list [--running]` | Show tasks and their status. Use `--running` to show only confirmed running tasks |
 | `bgx info NAME` | Show task details, launch diagnostics, and log paths |
 | `bgx log NAME [--tail N] [-f]` | Print all or the last N lines; `-f`/`--follow` streams new output |
+| `bgx log NAME --clear` | Clear a task's log while letting the task continue |
 | `bgx stop NAME [NAME...]` | Stop runs, keeping their records and logs |
 | `bgx stop --all` | Stop all safely identifiable runs in the current state directory |
 | `bgx rename OLD NEW` | Change a run's name without restarting it or replacing its log |
@@ -280,9 +281,13 @@ use `bgx start worker -- env MODE=prod PROGRAM`, or supply it again when calling
 - `log -f` follows the opened log even after task exit or name replacement; run it
   again to view a new execution. `--tail 0 -f` shows only new output. Observed
   truncation restarts reading at the beginning; Ctrl-C stops only the viewer.
-- Logs grow without an automatic size limit. To reclaim space during a run,
-  truncate its existing log file using the path shown by `info`; new output appends.
-  Renaming or deleting the file does not redirect the running process's output.
+- Logs grow without an automatic size limit. `bgx log NAME --clear` discards
+  existing output from a running or exited task. Use it without `--tail` or
+  `--follow`. Tasks started with v0.5.1 or later keep appending to the same file.
+  If a task is still running from before v0.5.1, restart it before clearing to
+  avoid gaps filled with NUL bytes.
+  If a log grows back to its previous size between checks, an existing `log -f`
+  can miss the first new bytes. Open a new follower after clearing to read them.
 - `prune` deletes only tasks currently assessed as `exited`, rechecking under each
   name's lock. It preserves running, stale, unknown, and unreadable tasks; errors
   are reported without blocking other candidates and cause a nonzero exit.

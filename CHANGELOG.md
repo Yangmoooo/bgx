@@ -7,6 +7,7 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `log NAME --clear` empties a task's log without stopping the task.
 - `list --running` shows only tasks confirmed to be running.
 
 ### Changed

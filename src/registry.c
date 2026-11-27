@@ -554,21 +554,38 @@ int store_rename(Store *s, const char *name, const char *new_name, Error *err) {
     return 0;
 }
 
-int store_log(Store *s, const char *name, Error *err) {
+static int open_log(Store *s, const char *name, int access, Error *err) {
     int dir = open_instance(s, name, false, err);
     if (dir < 0) return errno == ENOENT ? fail(err, "instance not found") : -1;
-    /* Pin the instance directory: name reuse removes and recreates it, so a
-       reader can never jump from an old record to a new run's log. */
+    /* Pin the instance directory so the record and log come from the same run. */
     Record record = {0};
     int loaded = load_record(dir, name, &record, err);
     int fd = -1;
     if (!loaded) {
-        bgx_test_point("log_record_loaded");
-        fd = regular_file(dir, BGX_LOG_FILE, O_RDONLY, err);
+        if (access == O_RDONLY) bgx_test_point("log_record_loaded");
+        fd = regular_file(dir, BGX_LOG_FILE, access, err);
     } else if (loaded == 1) fail(err, "incomplete record");
     record_free(&record);
     close(dir);
     return fd;
+}
+
+int store_log(Store *s, const char *name, Error *err) {
+    return open_log(s, name, O_RDONLY, err);
+}
+
+int store_clear_log(Store *s, const char *name, Error *err) {
+    if (store_open_locks(s, err)) return -1;
+    int lock = store_lock(s, name, err);
+    if (lock < 0) return -1;
+    int fd = open_log(s, name, O_WRONLY, err);
+    int rc = -1;
+    if (fd >= 0) {
+        rc = ftruncate(fd, 0) ? syserr(err, "clear log") : 0;
+        close(fd);
+    }
+    close(lock);
+    return rc;
 }
 
 char *store_log_path(Store *s, const char *name, Error *err) {

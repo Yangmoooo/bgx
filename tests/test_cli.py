@@ -1397,20 +1397,61 @@ class BgxTest(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertEqual(self.record()["launch"], "failed")
 
-    def test_log_writes_append_after_external_truncation(self):
+    def test_log_clear_preserves_running_task_and_open_log(self):
         gate = self.cwd / "continue"
-        self.start(code=(
+        record = self.start(code=(
             "import os,time; from pathlib import Path\n"
             "os.write(1,b'ready\\n')\n"
             "while not Path('continue').exists(): time.sleep(0.01)\n"
             "os.write(2,b'next\\n'); time.sleep(120)\n"
         ))
-        with self.log_path().open("wb"):
-            pass
-        gate.touch()
-        self.wait_log(b"next\n")
+        path = self.log_path()
+        with path.open("rb") as log:
+            child = self.follow()
+            self.expect_output(child, b"ready\n")
+            result = self.cli("log", "web", "--clear")
+            self.assertEqual((result.stdout, result.stderr), (b"", b""))
+            self.assertEqual(self.record(), record)
+            self.assertEqual(os.fstat(log.fileno()).st_ino, path.stat().st_ino)
+            self.assertEqual(log.read(), b"")
+            gate.touch()
+            self.expect_output(child, b"next\n")
+            self.stop_follow(child)
         self.cli("stop", "web")
         self.assertEqual(self.cli("log", "web").stdout, b"next\n")
+
+    def test_log_clear_waits_for_name_lock(self):
+        import fcntl
+        path = self.make_log(b"saved output\n")
+        with (self.state / "locks" / "web.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            child = self.spawn(["log", "--clear", "web"])
+            self.wait_for_name_lock(child, lock)
+            self.assertEqual(path.read_bytes(), b"saved output\n")
+        out, err = child.communicate(timeout=5)
+        self.assertEqual((child.returncode, out, err), (0, b"", b""))
+        self.assertEqual(path.read_bytes(), b"")
+
+    def test_log_clear_validates_arguments_and_files_before_truncating(self):
+        log = self.make_log(b"saved output\n")
+        for options in [("--clear", "--tail", "0"), ("-f", "--clear"), ("--clear", "--clear")]:
+            self.cli("log", "web", *options, expect=2)
+            self.assertEqual(log.read_bytes(), b"saved output\n")
+
+        meta = self.directory() / "meta.json"
+        saved = meta.read_bytes()
+        meta.write_text("{broken")
+        self.cli("log", "web", "--clear", expect=1)
+        self.assertEqual(log.read_bytes(), b"saved output\n")
+        meta.write_bytes(saved)
+
+        alias = self.base / "linked output"
+        os.link(log, alias)
+        self.cli("log", "web", "--clear", expect=1)
+        self.assertEqual(alias.read_bytes(), b"saved output\n")
+        log.unlink()
+        self.cli("log", "web", "--clear", expect=1)
+        self.assertFalse(log.exists())
 
     def test_log_missing_instance_does_not_create_state_or_locks(self):
         result = self.cli("log", "missing", expect=1)

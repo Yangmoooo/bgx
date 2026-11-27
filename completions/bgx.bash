@@ -4,6 +4,7 @@ _bgx_complete() {
   local cur=${COMP_WORDS[COMP_CWORD]} cmd=${COMP_WORDS[1]} word name rest candidate
   local i count=0 tail_value=0 has_tail=0 has_follow=0 has_force=0 has_dry_run=0
   local selected=' ' want_names=0 header=1 has_all=0 has_running=0
+  local has_clear=0
   local subcommands='start s restart stop rename list ls info log remove rm prune help version -h --help -V --version'
   local -a candidates
   COMPREPLY=()
@@ -25,6 +26,7 @@ _bgx_complete() {
         --all) has_all=1 ;;
         --tail) has_tail=1; tail_value=1 ;;
         -f|--follow) has_follow=1 ;;
+        --clear) [[ $cmd == log ]] || return 0; has_clear=1 ;;
         --force) has_force=1 ;;
         --dry-run) has_dry_run=1 ;;
         --running) has_running=1 ;;
@@ -50,9 +52,10 @@ _bgx_complete() {
       rename|info|log)
         ((count == 0)) && want_names=1
         candidates=(-h --help)
-        if [[ $cmd == log ]]; then
+        if [[ $cmd == log ]] && ((!has_clear)); then
           ((has_tail)) || candidates+=(--tail)
           ((has_follow)) || candidates+=(-f --follow)
+          ((has_tail || has_follow)) || candidates+=(--clear)
         fi
         ;;
       prune)

@@ -61,11 +61,12 @@ static const struct {
      "deletions are reported by name and make the command exit nonzero after other\n"
      "eligible tasks are removed.\n"
      "--dry-run lists what would be removed without changing files or waiting on locks.\n", {NULL}},
-    [CMD_LOG] = {"log", "log NAME [--tail N] [-f|--follow]", "Print a command's log, optionally following new output.",
+    [CMD_LOG] = {"log", "log NAME [--clear | [--tail N] [-f|--follow]]", "Print, follow, or clear a command's log.",
      "Print the full log by default, or the last N lines with --tail N.\n"
      "N must be a nonnegative integer; 0 prints nothing.\n"
      "-f/--follow keeps printing appended output until interrupted or the output closes.\n"
-     "A follow session stays with the log opened for this execution, even after the name is reused.\n", {NULL}},
+     "A follow session stays with the log opened for this execution, even after the name is reused.\n"
+     "--clear empties the current log while leaving the task alone. Use it without --tail or --follow.\n", {NULL}},
     [CMD_HELP] = {"help", "help [COMMAND]", "Show general or command-specific help.", "", {"-h", "--help"}},
     [CMD_VERSION] = {"version", "version", "Show the bgx version.", "", {"-V", "--version"}},
 };
@@ -125,7 +126,7 @@ static void report_error(const char *name, const Error *err) {
 
 typedef struct {
     Command command;
-    bool help, force, follow, dry_run, has_tail, all, running_only;
+    bool help, force, follow, clear_log, dry_run, has_tail, all, running_only;
     Command help_command;
     const char *name;
     const char *new_name;
@@ -194,6 +195,7 @@ static int parse_arguments(int argc, char **argv, Arguments *out, Error *err) {
         else if (command == CMD_STOP && !strcmp(arg, "--all")) flag = &out->all;
         else if (command == CMD_LIST && !strcmp(arg, "--running")) flag = &out->running_only;
         else if (command == CMD_PRUNE && !strcmp(arg, "--dry-run")) flag = &out->dry_run;
+        else if (command == CMD_LOG && !strcmp(arg, "--clear")) flag = &out->clear_log;
         else if (command == CMD_LOG && (!strcmp(arg, "-f") || !strcmp(arg, "--follow"))) flag = &out->follow;
         if (flag) {
             if (*flag) return fail(err, "duplicate option: %s", arg);
@@ -219,6 +221,8 @@ static int parse_arguments(int argc, char **argv, Arguments *out, Error *err) {
             out->name = arg;
         }
     }
+    if (out->clear_log && (out->has_tail || out->follow))
+        return fail(err, "--clear cannot be combined with --tail or --follow");
     if (out->all) {
         if (out->name) return fail(err, "--all cannot be combined with task names");
         return 0;
@@ -447,15 +451,21 @@ static int follow_log(int fd, const uintmax_t *tail, Error *err) {
     }
 }
 
-static int log_instance(const char *name, const uintmax_t *tail, bool follow, Error *err) {
+static int log_instance(const Arguments *args, Error *err) {
     Store s;
     int opened = store_open(&s, false, err);
     if (opened < 0) return -1;
     if (opened == 1) return fail(err, "instance not found");
-    int fd = store_log(&s, name, err);
+    if (args->clear_log) {
+        int rc = store_clear_log(&s, args->name, err);
+        store_close(&s);
+        return rc;
+    }
+    int fd = store_log(&s, args->name, err);
     store_close(&s);
     if (fd < 0) return -1;
-    int rc = follow ? follow_log(fd, tail, err) : print_log(fd, tail, err);
+    const uintmax_t *tail = args->has_tail ? &args->tail_lines : NULL;
+    int rc = args->follow ? follow_log(fd, tail, err) : print_log(fd, tail, err);
     close(fd);
     return rc;
 }
@@ -849,9 +859,7 @@ int main(int argc, char **argv) {
     case CMD_LIST: rc = list_instances(args.running_only, &err); break;
     case CMD_PRUNE: rc = prune_instances(args.dry_run, &err); break;
     case CMD_INFO: rc = info_instance(args.name, &err); break;
-    case CMD_LOG:
-        rc = log_instance(args.name, args.has_tail ? &args.tail_lines : NULL, args.follow, &err);
-        break;
+    case CMD_LOG: rc = log_instance(&args, &err); break;
     case CMD_STOP:
         if (!args.all) return mutate_instances(&args);
         rc = stop_all(&err);

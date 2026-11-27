@@ -82,6 +82,8 @@ class CompletionTest(unittest.TestCase):
                  (("start", "--", ""), set()),
                  (("s", "web", "--", "echo", "--"), set()),
                  (("log", "--tail", ""), set()),
+                 (("log", "web", "--c"), {"--clear"}),
+                 (("log", "--clear", "-"), {"-h", "--help"}),
                  (("log", "--tail", "5", "-"), {"-h", "--help", "-f", "--follow"}),
                  (("log", "-f", "-"), {"-h", "--help", "--tail"}),
                  (("rm", "-"), {"-h", "--help", "--force"}),
@@ -119,6 +121,7 @@ class CompletionTest(unittest.TestCase):
                  (("remove", "--force", "web", "w"), {"worker"}),
                  (("rm", "Web", "web", "w"), {"worker"}),
                  (("log", "--tail", "5", "w"), {"web", "worker"}),
+                 (("log", "--clear", "w"), {"web", "worker"}),
                  (("stop", "s"), {"stop"})]
         before = {str(p): p.read_bytes() for p in self.state.rglob("*") if p.is_file()}
         for shell in self.shells:
