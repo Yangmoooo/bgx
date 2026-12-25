@@ -17,6 +17,7 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `stop --all` and `prune` skip runs replaced during batch processing.
 - Check the process group's session before stopping it and handle reused PIDs.
 - Clean up remaining workers when a launch fails after the leader exits.
 

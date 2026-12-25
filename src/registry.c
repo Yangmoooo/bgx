@@ -207,7 +207,7 @@ int store_lock(Store *s, const char *name, Error *err) {
     return fd;
 }
 
-static int regular_file(int dir, const char *name, int flags, Error *err) {
+static int regular_file(int dir, const char *name, int flags, struct stat *info, Error *err) {
     int fd = openat(dir, name, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
     if (fd < 0) return syserr(err, name);
     struct stat st;
@@ -215,6 +215,7 @@ static int regular_file(int dir, const char *name, int flags, Error *err) {
         close(fd);
         return fail(err, "%s must be a private regular file", name);
     }
+    if (info) *info = st;
     return fd;
 }
 
@@ -405,13 +406,18 @@ error:
 
 static int load_record(int dir, const char *name, Record *out, Error *err) {
     memset(out, 0, sizeof(*out));
-    int fd = regular_file(dir, "meta.json", O_RDONLY, err);
+    struct stat st = {0};
+    int fd = regular_file(dir, "meta.json", O_RDONLY, &st, err);
     if (fd < 0) return errno == ENOENT ? 1 : -1;
     char *data = NULL;
     size_t length = 0;
     int rc = read_all(fd, BGX_MAX_META, &data, &length, err);
     close(fd);
     if (!rc) rc = decode_record(data, length, name, out, err);
+    if (!rc) {
+        out->meta_device = st.st_dev;
+        out->meta_inode = st.st_ino;
+    }
     free(data);
     return rc;
 }
@@ -493,7 +499,7 @@ int store_exists(Store *s, const char *name, Error *err) {
 int store_create_log(Store *s, const char *name, Error *err) {
     int dir = open_instance(s, name, true, err);
     if (dir < 0) return -1;
-    int fd = regular_file(dir, BGX_LOG_FILE, O_CREAT | O_EXCL | O_WRONLY | O_APPEND, err);
+    int fd = regular_file(dir, BGX_LOG_FILE, O_CREAT | O_EXCL | O_WRONLY | O_APPEND, NULL, err);
     if (fd >= 0 && fchmod(fd, 0600)) {
         syserr(err, "secure log");
         close(fd);
@@ -563,7 +569,7 @@ static int open_log(Store *s, const char *name, int access, Error *err) {
     int fd = -1;
     if (!loaded) {
         if (access == O_RDONLY) bgx_test_point("log_record_loaded");
-        fd = regular_file(dir, BGX_LOG_FILE, access, err);
+        fd = regular_file(dir, BGX_LOG_FILE, access, NULL, err);
     } else if (loaded == 1) fail(err, "incomplete record");
     record_free(&record);
     close(dir);

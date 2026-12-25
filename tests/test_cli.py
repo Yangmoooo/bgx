@@ -673,11 +673,15 @@ class BgxTest(unittest.TestCase):
         self.assertIn(b"running", self.cli("info", "web").stdout)
 
     @unittest.skipUnless(os.environ.get("BGX_FAULT_BIN"), "requires fault-test binary")
-    def test_stop_all_rechecks_under_lock_and_uses_initial_name_list(self):
+    def test_stop_all_rechecks_under_lock_and_skips_replacements(self):
         import fcntl
         self.start("aaa")
         self.start("gone")
         self.start("moved")
+        self.start("restarted")
+        self.start("reused")
+        self.cli("stop", "reused")
+        self.start("unchanged")
         notice = self.base / "all-notice"
         child = subprocess.Popen([os.environ["BGX_FAULT_BIN"], "stop", "--all"],
                                  env=dict(self.env, BGX_TEST_POINT="stop_all_enumerated",
@@ -689,6 +693,9 @@ class BgxTest(unittest.TestCase):
         self.cli("rm", "gone")
         self.cli("rename", "moved", "renamed")
         self.start("new")
+        self.cli("restart", "restarted")
+        self.track("restarted")
+        self.start("reused")
         original = self.record("aaa")
         pending = deepcopy(original)
         pending["launch"] = "pending"
@@ -704,7 +711,8 @@ class BgxTest(unittest.TestCase):
         self.assertNotIn(b"bgx: moved:", err)
         self.assertEqual(self.record("aaa"), pending)
         os.kill(original["process_identity"]["pid"], 0)
-        for name in ["new", "renamed"]:
+        self.assertTrue(self.record("unchanged")["exited"])
+        for name in ["new", "renamed", "restarted", "reused"]:
             self.assertIn(b"running", self.cli("info", name).stdout)
 
     @unittest.skipUnless(os.environ.get("BGX_FAULT_BIN"), "requires fault-test binary")
@@ -2209,6 +2217,25 @@ class BgxTest(unittest.TestCase):
         self.assertEqual(err, b"")
         self.assertFalse(self.directory().exists())
         self.assertTrue((self.state / "locks" / "web.lock").exists())
+
+    @unittest.skipUnless(os.environ.get("BGX_FAULT_BIN"), "requires fault-test binary")
+    def test_prune_keeps_log_of_replacement_that_already_exited(self):
+        self.make_log(b"previous run\n")
+        self.cli("start", "aaa", "--", TRUE)
+        self.cli("stop", "aaa")
+        notice = self.base / "prune-notice"
+        child = subprocess.Popen([os.environ["BGX_FAULT_BIN"], "prune"],
+                                 env=dict(self.env, BGX_TEST_POINT="prune_candidate", BGX_TEST_NOTIFY=str(notice)),
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.followers.append(child)
+        self.wait_test_point(child, notice)
+        self.cli("start", "web", "--", "/bin/echo", "new run")
+        self.track()
+        self.wait_exited()
+        child.send_signal(signal.SIGCONT)
+        out, err = child.communicate(timeout=5)
+        self.assertEqual((child.returncode, out, err), (0, b"Removed aaa\nRemoved 1 task(s).\n", b""))
+        self.assertEqual(self.cli("log", "web").stdout, b"new run\n")
 
     @unittest.skipUnless(os.environ.get("BGX_FAULT_BIN"), "requires fault-test binary")
     def test_prune_skips_a_name_reused_as_running_before_locking(self):

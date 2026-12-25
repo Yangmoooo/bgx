@@ -39,7 +39,7 @@ static const struct {
      "Process names in order, continuing after errors; any failure makes the command exit nonzero.\n", {NULL}},
     [CMD_STOP] = {"stop", "stop {NAME [NAME...] | --all}", "Stop background commands and their process groups.",
      "Send TERM, wait up to 5 seconds, then KILL if needed. Keep records and logs.\n"
-     "--all selects all recorded names in the current state directory; do not combine it with names.\n"
+     "--all selects recorded runs and skips replacements. Use it without names.\n"
      "Already-exited runs are harmless; stale, unknown, or unreadable records report errors.\n"
      "Process names in order, continuing after errors; any failure makes the command exit nonzero.\n", {NULL}},
     [CMD_RENAME] = {"rename", "rename OLD NEW", "Rename a run, keeping its process and log.",
@@ -57,7 +57,7 @@ static const struct {
      "Runs must have exited. --force applies to every name and deletes data without stopping processes.\n"
      "Process names in order, continuing after errors; any failure makes the command exit nonzero.\n", {"rm"}},
     [CMD_PRUNE] = {"prune", "prune [--dry-run]", "Remove records and logs for tasks that have exited.",
-     "Only tasks assessed as exited qualify; running tasks are skipped silently and no\n"
+     "Only tasks assessed as exited qualify; running or replaced tasks are skipped and no\n"
      "processes are signalled. Stale or unknown identity, unreadable records, and failed\n"
      "deletions are reported by name and make the command exit nonzero after other\n"
      "eligible tasks are removed.\n"
@@ -628,43 +628,6 @@ static int mutate_instances(const Arguments *args) {
     return failed ? 1 : 0;
 }
 
-static int stop_all(Error *err) {
-    Store s;
-    int opened = store_open(&s, false, err);
-    if (opened < 0) return -1;
-    if (opened == 1) return 0;
-    char **names = NULL;
-    size_t count = 0;
-    /* A partial enumeration must never authorize a partial stop-all. */
-    int rc = store_names(&s, &names, &count, err);
-    if (!rc && count) rc = store_open_locks(&s, err);
-    bool failed = false;
-    if (!rc) bgx_test_point("stop_all_enumerated");
-    for (size_t i = 0; !rc && i < count; ++i) {
-        Error detail = {0};
-        int lock = store_lock(&s, names[i], &detail);
-        int stopped = -1;
-        if (lock >= 0) {
-            Record record;
-            int loaded = store_load(&s, names[i], &record, &detail);
-            /* A concurrently removed/renamed entry needs no further action. */
-            stopped = loaded == 1 ? 0 : loaded;
-            if (!loaded) stopped = stop_locked(&s, names[i], &record, &detail);
-            record_free(&record);
-            close(lock);
-        }
-        if (stopped) {
-            report_error(names[i], &detail);
-            failed = true;
-        }
-    }
-    for (size_t i = 0; i < count; ++i) free(names[i]);
-    free(names);
-    store_close(&s);
-    if (rc) return -1;
-    return failed ? fail(err, "some runs could not be stopped") : 0;
-}
-
 static int rename_instance(const char *name, const char *new_name, Error *err) {
     Store s;
     int opened = store_open(&s, false, err);
@@ -695,90 +658,117 @@ done:
     return rc;
 }
 
-/* Delete one candidate under its name lock. The record is reloaded and reassessed
-   while locked so a task that started while waiting is never removed. Errors
-   are named and do not prevent later candidates from being processed. */
-static void prune_candidate(Store *s, const char *name, size_t *removed, bool *failed) {
-    Error detail = {0};
-    int lock = store_lock(s, name, &detail);
-    if (lock < 0) { report_error(name, &detail); *failed = true; return; }
-    Record task;
-    int loaded = store_load(s, name, &task, &detail);
-    if (loaded == 1) {
-        /* Concurrent preparation/removal: the record is already gone. */
-    } else if (loaded < 0) {
-        report_error(name, &detail);
-        *failed = true;
-    } else {
-        Status state = task_status(&task, NULL, &detail);
-        if (state == RUNNING) {
-            /* The name was reused for a running task while waiting. */
-        } else if (state != EXITED) {
-            if (!detail.text[0]) fail(&detail, "%s", status_name(state));
-            report_error(name, &detail);
-            *failed = true;
-        } else if (store_remove(s, name, &detail)) {
-            report_error(name, &detail);
-            *failed = true;
-        } else {
-            printf("Removed %s\n", name);
-            (*removed)++;
-        }
-        record_free(&task);
-    }
-    close(lock);
+/* Record only the identity of a selected run, never its full argv or log.
+   The file also distinguishes failed launches that never acquired a PID. */
+typedef struct {
+    const char *name;
+    Identity identity;
+    dev_t device;
+    ino_t inode;
+} RunTarget;
+
+static bool matches_target(const RunTarget *target, const Record *record) {
+    const Identity *a = &target->identity, *b = &record->identity;
+    return target->device == record->meta_device && target->inode == record->meta_inode &&
+           a->pid == b->pid && a->pgid == b->pgid &&
+           !strcmp(a->birth, b->birth) && !strcmp(a->boot, b->boot);
 }
 
-static int prune_instances(bool dry_run, Error *err) {
+/* 1: eligible, 0: skip, -1: report an error for this name. */
+static int can_prune(const Record *record, Error *err) {
+    Status state = task_status(record, NULL, err);
+    if (state == EXITED) return 1;
+    if (state == RUNNING) return 0;
+    if (!err->text[0]) fail(err, "%s", status_name(state));
+    return -1;
+}
+
+/* Return 1 for a removal, 0 for a successful stop or skip, -1 on error. */
+static int apply_target(Store *s, Command command, const RunTarget *target, Error *err) {
+    const char *name = target->name;
+    int lock = store_lock(s, name, err);
+    if (lock < 0) return -1;
+    Record record;
+    int loaded = store_load(s, name, &record, err);
+    int rc = loaded < 0 ? -1 : 0;
+    if (!loaded && matches_target(target, &record)) {
+        if (command == CMD_STOP) {
+            rc = stop_locked(s, name, &record, err);
+        } else {
+            rc = can_prune(&record, err);
+            if (rc == 1 && store_remove(s, name, err)) rc = -1;
+        }
+    }
+    record_free(&record);
+    close(lock);
+    return rc;
+}
+
+static int mutate_all(Command command, bool dry_run, Error *err) {
     Store s;
     int opened = store_open(&s, false, err);
     if (opened < 0) return -1;
     char **names = NULL;
-    size_t count = 0;
-    /* Enumerate fully before deleting: a partial name list must not authorize work. */
+    size_t count = 0, selected = 0, removed = 0;
+    bool failed = false;
     int rc = opened == 1 ? 0 : store_names(&s, &names, &count, err);
-    size_t removed = 0;
-    bool failed = false, locks = false;
-    for (size_t i = 0; !rc && i < count; ++i) {
-        Record task;
-        Error detail = {0};
-        int loaded = store_load(&s, names[i], &task, &detail);
-        if (loaded == 1) continue; /* Concurrent preparation/removal. */
-        if (loaded < 0) {
-            report_error(names[i], &detail);
-            failed = true;
-            continue;
-        }
-        Status state = task_status(&task, NULL, &detail);
-        record_free(&task);
-        if (state == RUNNING) continue; /* Running tasks are silent, normal skips. */
-        if (state != EXITED) {
-            if (!detail.text[0]) fail(&detail, "%s", status_name(state));
-            report_error(names[i], &detail);
-            failed = true;
-            continue;
-        }
-        if (dry_run) {
-            printf("Would remove %s\n", names[i]);
-            removed++;
-            continue;
-        }
-        if (!locks) {
-            /* An existing store without a lock directory still coordinates names. */
-            if (store_open_locks(&s, err)) { rc = -1; break; }
-            locks = true;
-        }
-        bgx_test_point("prune_candidate");
-        prune_candidate(&s, names[i], &removed, &failed);
+    RunTarget *targets = NULL;
+    if (rc || !count) goto done;
+    targets = calloc(count, sizeof(*targets));
+    if (!targets) {
+        rc = fail(err, "out of memory");
+        goto done;
     }
+
+    /* Finish selection before waiting on any name lock. A later start or
+       restart under the same name must never become part of this batch. */
+    for (size_t i = 0; i < count; ++i) {
+        Record record;
+        Error detail = {0};
+        int loaded = store_load(&s, names[i], &record, &detail);
+        if (loaded == 1) continue;
+        int eligible = -1;
+        if (!loaded) {
+            if (command == CMD_PRUNE) eligible = can_prune(&record, &detail);
+            else if (record.launch == PENDING) unsafe_status(names[i], UNKNOWN, &detail);
+            else eligible = !record.exited;
+        }
+        if (eligible < 0) {
+            report_error(names[i], &detail);
+            failed = true;
+        } else if (eligible) {
+            targets[selected++] = (RunTarget){names[i], record.identity,
+                                              record.meta_device, record.meta_inode};
+        }
+        record_free(&record);
+    }
+    if (selected && !dry_run) {
+        rc = store_open_locks(&s, err);
+        if (rc) goto done;
+        bgx_test_point(command == CMD_STOP ? "stop_all_enumerated" : "prune_candidate");
+    }
+    for (size_t i = 0; i < selected; ++i) {
+        const char *name = targets[i].name;
+        Error detail = {0};
+        int result = dry_run ? 1 : apply_target(&s, command, &targets[i], &detail);
+        if (result < 0) {
+            report_error(name, &detail);
+            failed = true;
+        } else if (result == 1) {
+            printf(dry_run ? "Would remove %s\n" : "Removed %s\n", name);
+            removed++;
+        }
+    }
+done:
+    free(targets);
     for (size_t i = 0; i < count; ++i) free(names[i]);
     free(names);
     store_close(&s);
     if (rc) return -1;
+    if (command == CMD_STOP) return failed ? fail(err, "some runs could not be stopped") : 0;
     printf(dry_run ? "Would remove %zu task(s).\n" : "Removed %zu task(s).\n", removed);
     if (fflush(stdout)) return syserr(err, "write output");
-    if (failed) return fail(err, "some tasks could not be pruned");
-    return 0;
+    return failed ? fail(err, "some tasks could not be pruned") : 0;
 }
 
 static int list_instances(bool running_only, Error *err) {
@@ -859,12 +849,12 @@ int main(int argc, char **argv) {
     switch (args.command) {
     case CMD_VERSION: printf("bgx %s\n", BGX_VERSION); return 0;
     case CMD_LIST: rc = list_instances(args.running_only, &err); break;
-    case CMD_PRUNE: rc = prune_instances(args.dry_run, &err); break;
+    case CMD_PRUNE: rc = mutate_all(CMD_PRUNE, args.dry_run, &err); break;
     case CMD_INFO: rc = info_instance(args.name, &err); break;
     case CMD_LOG: rc = log_instance(&args, &err); break;
     case CMD_STOP:
         if (!args.all) return mutate_instances(&args);
-        rc = stop_all(&err);
+        rc = mutate_all(CMD_STOP, false, &err);
         break;
     case CMD_RENAME: rc = rename_instance(args.name, args.new_name, &err); break;
     case CMD_START: case CMD_RESTART: case CMD_REMOVE:

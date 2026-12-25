@@ -190,12 +190,14 @@ are not rolled back. Syntax errors are rejected before any operation. `remove
 --force` applies to every supplied name. `ls` and `rm` are aliases for `list` and
 `remove`.
 
-`stop --all` takes a list of recorded names, then checks and stops each under its
-name lock. It keeps all records and logs, succeeds if there is nothing to stop,
-and continues after errors. Stale, unknown, or unreadable records are reported
-without signalling their processes and make the command exit nonzero. Names
-added after enumeration are not included; names removed or renamed before their
-turn are skipped. Do not combine `--all` with explicit names.
+`stop --all` and `prune` select runs before waiting for any name locks. They
+recheck each selected run under its lock and skip it if it has since been
+removed, renamed, restarted, or replaced. A new run can safely reuse the name.
+
+`stop --all` keeps records and logs and succeeds if there is nothing to stop.
+Stale, unknown, or unreadable records are reported and skipped. The command
+continues after errors and exits nonzero if any occurred. Use `--all` without
+explicit names.
 
 ### Shell commands
 

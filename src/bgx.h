@@ -45,6 +45,10 @@ typedef struct {
     bool exited; /* Confirmed completion; retained identity is historical. */
     bool has_identity;
     Identity identity;
+    /* Source file of a loaded record. Even pre-fork failures have a log
+       and metadata to protect against concurrent name reuse during prune. */
+    dev_t meta_device;
+    ino_t meta_inode;
     LaunchState launch;
     char error[512];
 } Record;
