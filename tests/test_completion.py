@@ -142,6 +142,7 @@ class CompletionTest(unittest.TestCase):
 
     def test_partial_list_and_configured_state(self):
         self.make_runs()
+        (self.state / "instances/wrong.name").mkdir()
         (self.state / "instances/web/meta.json").write_text("{broken")
         for shell in self.shells:
             self.assertEqual(self.complete(shell, "rm", "w"), {"web", "worker"})

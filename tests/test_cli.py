@@ -1005,6 +1005,18 @@ class BgxTest(unittest.TestCase):
                 self.assertIn(b"invalid", result.stderr)
                 self.assertEqual(meta.read_text(), contents)
 
+    def test_list_skips_invalid_directory_names_and_reports_each_one(self):
+        self.start("worker")
+        self.cli("start", "done", "--", TRUE)
+        self.cli("stop", "done")
+        for key in ["bad.name", "wrong~key"]:
+            (self.state / "instances" / key).mkdir()
+        for args, expected in [(("list",), [b"done", b"worker"]), (("ls", "--running"), [b"worker"])]:
+            result = self.cli(*args, expect=1)
+            self.assertEqual([row.split()[0] for row in result.stdout.splitlines()[1:]], expected)
+            self.assertIn(b"bad.name", result.stderr)
+            self.assertIn(b"wrong~key", result.stderr)
+
     def test_list_running_filters_by_status_and_preserves_read_errors(self):
         self.start("live")
         self.start("done")

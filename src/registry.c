@@ -606,7 +606,8 @@ static int compare_names(const void *a, const void *b) {
     return strcmp(*(char *const *)a, *(char *const *)b);
 }
 
-int store_names(Store *s, char ***names, size_t *count, Error *err) {
+int store_names(Store *s, char ***names, size_t *count,
+                void (*report_invalid)(const char *, const Error *), Error *err) {
     *names = NULL; *count = 0;
     int fd = dup(s->instances);
     if (fd < 0) return syserr(err, "duplicate registry directory");
@@ -625,7 +626,13 @@ int store_names(Store *s, char ***names, size_t *count, Error *err) {
         }
         if (!S_ISDIR(st.st_mode)) continue;
         char decoded[129];
-        if (key_name(ent->d_name, decoded, err)) { rc = -1; break; }
+        Error detail = {0};
+        if (key_name(ent->d_name, decoded, &detail)) {
+            if (!report_invalid) { *err = detail; rc = -1; break; }
+            report_invalid(ent->d_name, &detail);
+            rc = 1;
+            continue;
+        }
         char *name = strdup(decoded);
         char **grown = realloc(*names, (*count + 1) * sizeof(**names));
         if (!name || !grown) {
@@ -637,6 +644,6 @@ int store_names(Store *s, char ***names, size_t *count, Error *err) {
         (*names)[(*count)++] = name;
     }
     closedir(dir);
-    if (!rc && *count) qsort(*names, *count, sizeof(**names), compare_names);
+    if (rc >= 0 && *count) qsort(*names, *count, sizeof(**names), compare_names);
     return rc;
 }

@@ -121,7 +121,10 @@ static bool is_help(const char *arg) { return !strcmp(arg, "--help") || !strcmp(
 /* Operation errors carry a reason; the reporting boundary adds task context. */
 static void report_error(const char *name, const Error *err) {
     fputs("bgx: ", stderr);
-    if (name) fprintf(stderr, "%s: ", name);
+    if (name) {
+        print_arg(stderr, name);
+        fputs(": ", stderr);
+    }
     fprintf(stderr, "%s\n", err->text[0] ? err->text : "operation failed");
 }
 
@@ -743,7 +746,7 @@ static int mutate_all(Command command, bool dry_run, Error *err) {
     char **names = NULL;
     size_t count = 0, selected = 0, removed = 0;
     bool failed = false;
-    int rc = opened == 1 ? 0 : store_names(&s, &names, &count, err);
+    int rc = opened == 1 ? 0 : store_names(&s, &names, &count, NULL, err);
     RunTarget *targets = NULL;
     if (rc || !count) goto done;
     targets = calloc(count, sizeof(*targets));
@@ -811,8 +814,9 @@ static int list_instances(bool running_only, Error *err) {
     if (opened == 1) return fflush(stdout) ? syserr(err, "write output") : 0;
     char **names = NULL;
     size_t count = 0;
-    int rc = store_names(&s, &names, &count, err);
-    bool incomplete = false;
+    int rc = store_names(&s, &names, &count, report_error, err);
+    bool incomplete = rc == 1;
+    if (incomplete) rc = 0;
     for (size_t i = 0; !rc && i < count; ++i) {
         Record task;
         Error load_error = {0};

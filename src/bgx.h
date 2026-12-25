@@ -86,7 +86,10 @@ int store_rename(Store *s, const char *name, const char *new_name, Error *err);
 /* Open the log and load its record from the same directory. Caller owns both. */
 int store_log(Store *s, const char *name, bool writable, Record *record, Error *err);
 char *store_log_path(Store *s, const char *name, Error *err); /* owned absolute path */
-int store_names(Store *s, char ***names, size_t *count, Error *err);
+/* With a reporter, skip invalid directory names and return 1 for a partial list.
+   Without one, any invalid name aborts enumeration. */
+int store_names(Store *s, char ***names, size_t *count,
+                void (*report_invalid)(const char *, const Error *), Error *err);
 
 typedef enum { RUNNING, EXITED, STALE, UNKNOWN } Status;
 const char *status_name(Status status);

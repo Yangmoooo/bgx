@@ -282,10 +282,11 @@ use `bgx start worker -- env MODE=prod PROGRAM`, or supply it again when calling
 - `stop` refuses `stale`/`unknown` tasks. It sends TERM to the process group, waits
   up to 5 seconds, then sends KILL and waits up to 2 more. Processes that leave
   the group are outside bgx's control; commands using `sudo` may need manual stopping.
-- `list` continues past invalid records and returns nonzero. It shows invalid
-  records as `unknown` by default. With `--running`, it omits those rows and still
-  reports the errors on stderr.
-  `info` is read-only and returns success for readable records regardless of status.
+- `list` reports invalid entries on stderr, continues listing other tasks, and
+  returns nonzero. It skips directories whose names cannot be decoded. A task
+  with unreadable metadata appears as `unknown` unless you use `--running`.
+  An invalid directory name aborts `stop --all` and `prune` before either acts.
+- `info` is read-only and returns success for readable records regardless of status.
   Recorded PIDs are historical information, not proof of a live process.
 - `log -f` follows the opened log even after task exit or name replacement; run it
   again to view a new execution. `--tail 0 -f` shows only new output. Observed
