@@ -9,6 +9,7 @@
 #include <sys/proc_info.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <unistd.h>
 
 const bool platform_process_sees_zombies = false;
 
@@ -31,6 +32,8 @@ int platform_process(pid_t pid, ProcInfo *out, Error *err) {
         return fail(err, "inspect PID %ld: %s", (long)pid, errno ? strerror(errno) : "incomplete process information");
     }
     out->pgid = (pid_t)info.pbi_pgid;
+    out->sid = getsid(pid);
+    if (out->sid < 0) return errno == ESRCH ? 1 : syserr(err, "inspect process session");
     out->uid = info.pbi_uid;
     out->zombie = info.pbi_status == SZOMB;
     out->execed = (info.pbi_flags & PROC_FLAG_EXEC) != 0;
@@ -39,8 +42,7 @@ int platform_process(pid_t pid, ProcInfo *out, Error *err) {
     return 0;
 }
 
-int platform_group_live(pid_t pgid, bool *live, Error *err) {
-    *live = false;
+int platform_group_member(pid_t pgid, ProcInfo *member, Error *err) {
     int capacity = 4096;
     for (int attempt = 0; attempt < 6; ++attempt) {
         pid_t *pids = malloc((size_t)capacity);
@@ -51,13 +53,17 @@ int platform_group_live(pid_t pgid, bool *live, Error *err) {
         /* libproc returns zero both for an empty result and for syscall errors. */
         if (bytes < 0 || (!bytes && errno)) { free(pids); return syserr(err, "list process group"); }
         if (bytes >= capacity) { free(pids); capacity *= 2; continue; }
-        int rc = 0;
+        int rc = 1;
         for (size_t i = 0; i < (size_t)bytes / sizeof(*pids); ++i) {
             if (pids[i] <= 0) continue;
             ProcInfo info;
             int found = platform_process(pids[i], &info, err);
             if (found < 0) { rc = -1; break; }
-            if (!found && info.pgid == pgid && !info.zombie) { *live = true; break; }
+            if (!found && info.pgid == pgid && !info.zombie) {
+                *member = info;
+                rc = 0;
+                break;
+            }
         }
         free(pids);
         return rc;

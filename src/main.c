@@ -46,10 +46,11 @@ static const struct {
      "The new name must be unused. The old name stops working after a successful rename.\n"
      "Running and exited runs can be renamed; stale, unknown, and invalid records are refused.\n", {NULL}},
     [CMD_LIST] = {"list", "list [--running]", "List background commands and their status.",
-     "Show name, status, PID, uptime, and command.\n"
+     "Show name, status, leader PID, process group ID (PGID), uptime, and command.\n"
+     "A running group with an exited leader shows '-' for PID.\n"
      "--running shows only tasks confirmed to be running.\n", {"ls"}},
     [CMD_INFO] = {"info", "info NAME", "Show a task's record and current status.",
-     "Show recorded process IDs, local start time, uptime, directory, command, and log path.\n"
+     "Show recorded process IDs, leader status, start time, uptime, directory, command, and log path.\n"
      "Recorded IDs are historical metadata, not proof that a process is still running.\n"
      "Startup failures include their diagnostics; pending launches have unknown status.\n", {NULL}},
     [CMD_REMOVE] = {"remove", "remove NAME [NAME...] [--force]", "Remove run records and logs.",
@@ -234,13 +235,13 @@ static int parse_arguments(int argc, char **argv, Arguments *out, Error *err) {
     return 0;
 }
 
-static Status task_status(const Record *record, Error *err) {
+static Status task_status(const Record *record, bool *leader_alive, Error *err) {
     if (record->launch == PENDING) {
         fail(err, "launch outcome has not been confirmed");
         return UNKNOWN;
     }
     if (record->exited) return EXITED;
-    return process_inspect(&record->identity, err);
+    return process_inspect(&record->identity, leader_alive, err);
 }
 
 static int unsafe_status(const char *name, Status state, Error *err) {
@@ -335,7 +336,7 @@ done:
 
 static int start_locked(Store *s, const char *name, Record *record, int argc, char **argv, Error *err) {
     if (record->name) {
-        Status state = task_status(record, err);
+        Status state = task_status(record, NULL, err);
         if (state == RUNNING) return fail(err, "is running; stop it before reusing its name");
         if (state != EXITED) return unsafe_status(name, state, err);
     }
@@ -350,7 +351,7 @@ static int start_locked(Store *s, const char *name, Record *record, int argc, ch
 }
 
 static int stop_locked(Store *s, const char *name, Record *record, Error *err) {
-    Status state = task_status(record, err);
+    Status state = task_status(record, NULL, err);
     if (state == RUNNING) {
         if (process_stop(&record->identity, err)) return -1;
     } else if (state != EXITED) return unsafe_status(name, state, err);
@@ -360,7 +361,7 @@ static int stop_locked(Store *s, const char *name, Record *record, Error *err) {
 }
 
 static int remove_locked(Store *s, const char *name, Record *record, Error *err) {
-    Status state = task_status(record, err);
+    Status state = task_status(record, NULL, err);
     if (state == RUNNING) return fail(err, "is running; stop it before removing");
     if (state != EXITED) return unsafe_status(name, state, err);
     return store_remove(s, name, err);
@@ -500,7 +501,8 @@ static void format_uptime(time_t started, char out[32]) {
 
 static int print_info(const Record *record, const char *log_path, Error *err) {
     Error observation = {0};
-    Status state = task_status(record, &observation);
+    bool leader_alive = false;
+    Status state = task_status(record, &leader_alive, &observation);
     char pid[32] = "-", pgid[32] = "-", uptime[32] = "-", started[64];
     struct tm local;
     if (!localtime_r(&record->started, &local) ||
@@ -518,6 +520,7 @@ static int print_info(const Record *record, const char *log_path, Error *err) {
         printf("%-14s %s\n", "Reason:", observation.text);
     printf("%-14s %s\n", "Recorded PID:", pid);
     printf("%-14s %s\n", "Recorded PGID:", pgid);
+    if (state == RUNNING) printf("%-14s %s\n", "Leader:", leader_alive ? "running" : "exited");
     printf("%-14s %s\n", "Started:", started);
     printf("%-14s %s\n", "Uptime:", uptime);
     info_value("Directory:", record->cwd);
@@ -681,7 +684,7 @@ static int rename_instance(const char *name, const char *new_name, Error *err) {
     int loaded = store_load(&s, name, &record, err);
     if (loaded < 0) goto done;
     if (loaded == 1) { fail(err, "instance not found"); goto done; }
-    Status state = task_status(&record, err);
+    Status state = task_status(&record, NULL, err);
     if (state != RUNNING && state != EXITED) { unsafe_status(name, state, err); goto done; }
     rc = !strcmp(name, new_name) ? 0 : store_rename(&s, name, new_name, err);
 done:
@@ -707,7 +710,7 @@ static void prune_candidate(Store *s, const char *name, size_t *removed, bool *f
         report_error(name, &detail);
         *failed = true;
     } else {
-        Status state = task_status(&task, &detail);
+        Status state = task_status(&task, NULL, &detail);
         if (state == RUNNING) {
             /* The name was reused for a running task while waiting. */
         } else if (state != EXITED) {
@@ -746,7 +749,7 @@ static int prune_instances(bool dry_run, Error *err) {
             failed = true;
             continue;
         }
-        Status state = task_status(&task, &detail);
+        Status state = task_status(&task, NULL, &detail);
         record_free(&task);
         if (state == RUNNING) continue; /* Running tasks are silent, normal skips. */
         if (state != EXITED) {
@@ -782,7 +785,7 @@ static int list_instances(bool running_only, Error *err) {
     Store s;
     int opened = store_open(&s, false, err);
     if (opened < 0) return -1;
-    printf("%-24s %-9s %-8s %-14s %s\n", "NAME", "STATUS", "PID", "UPTIME", "COMMAND");
+    printf("%-24s %-9s %-8s %-8s %-14s %s\n", "NAME", "STATUS", "PID", "PGID", "UPTIME", "COMMAND");
     if (opened == 1) return fflush(stdout) ? syserr(err, "write output") : 0;
     char **names = NULL;
     size_t count = 0;
@@ -795,29 +798,28 @@ static int list_instances(bool running_only, Error *err) {
         if (loaded == 1) continue; /* Concurrent preparation/removal. */
         if (loaded < 0) {
             if (!running_only)
-                printf("%-24s %-9s %-8s %-14s %s\n", names[i], status_name(UNKNOWN), "-", "-", "-");
+                printf("%-24s %-9s %-8s %-8s %-14s %s\n", names[i], status_name(UNKNOWN), "-", "-", "-", "-");
             report_error(names[i], &load_error);
             incomplete = true;
             continue;
         }
         Error inspect_error = {0};
-        Status state = task_status(&task, &inspect_error);
+        bool leader_alive = false;
+        Status state = task_status(&task, &leader_alive, &inspect_error);
         if (running_only && state != RUNNING) {
             record_free(&task);
             continue;
         }
-        const Record *confirmed = &task;
-        const char *const *argv = (const char *const *)task.argv;
-        size_t argc = task.argc;
-        char pid[32] = "-", uptime[32] = "-";
-        if (state == RUNNING && confirmed && confirmed->has_identity) {
-            snprintf(pid, sizeof(pid), "%ld", (long)confirmed->identity.pid);
-            format_uptime(confirmed->started, uptime);
+        char pid[32] = "-", pgid[32] = "-", uptime[32] = "-";
+        if (state == RUNNING) {
+            if (leader_alive) snprintf(pid, sizeof(pid), "%ld", (long)task.identity.pid);
+            snprintf(pgid, sizeof(pgid), "%ld", (long)task.identity.pgid);
+            format_uptime(task.started, uptime);
         }
-        printf("%-24s %-9s %-8s %-14s ", names[i], status_name(state), pid, uptime);
-        for (size_t j = 0; j < argc; ++j) {
+        printf("%-24s %-9s %-8s %-8s %-14s ", names[i], status_name(state), pid, pgid, uptime);
+        for (size_t j = 0; j < task.argc; ++j) {
             if (j) fputc(' ', stdout);
-            print_arg(stdout, argv[j]);
+            print_arg(stdout, task.argv[j]);
         }
         fputc('\n', stdout);
         record_free(&task);

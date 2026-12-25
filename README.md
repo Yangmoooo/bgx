@@ -5,7 +5,9 @@ from any terminal—even after closing the original one.
 
 ```sh
 bgx start web -- python3 -m http.server 8000
+bgx list --running
 bgx log web --tail 20
+bgx restart web
 bgx stop web
 bgx start web -- python3 -m http.server 9000
 bgx stop web
@@ -118,7 +120,7 @@ files. Neither method stops runs or removes their state directory.
 | --- | --- |
 | `bgx start [NAME] -- PROGRAM [ARGS...]` | Start a command and print its name |
 | `bgx restart NAME [NAME...]` | Restart recorded commands under the same names |
-| `bgx list [--running]` | Show tasks and their status. Use `--running` to show only confirmed running tasks |
+| `bgx list [--running]` | Show status, PID, PGID, uptime, and command. Use `--running` for active tasks |
 | `bgx info NAME` | Show task details, launch diagnostics, and log paths |
 | `bgx log NAME [--tail N] [-f]` | Print all or the last N lines; `-f`/`--follow` streams new output |
 | `bgx log NAME --clear` | Clear a task's log while letting the task continue |
@@ -267,6 +269,11 @@ use `bgx start worker -- env MODE=prod PROGRAM`, or supply it again when calling
 - Status is `running`, `exited`, `stale` (identity mismatch), or `unknown`.
   Uncertain launches remain `unknown` and block name reuse. Inspect and stop any
   remaining processes before clearing records with `remove --force`.
+- `list` shows the live group leader's process ID (PID) and the process group
+  ID (PGID) that `stop` targets. They start out equal. If a wrapper exits while
+  its workers keep running in the group, PID becomes `-` and PGID stays visible.
+  `info` keeps the recorded IDs and shows whether a running group still has a
+  live leader. bgx checks the group's session and user before sending signals.
 - An error does not always mean no process ran. If execution and its record are
   confirmed but a later directory sync fails, bgx reports that the command
   started; use its name to inspect or stop it.

@@ -13,9 +13,11 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - `restart` accepts multiple task names and prints each successful restart.
+- `list` shows both PID and PGID. PID becomes `-` when the group leader exits.
 
 ### Fixed
 
+- Check the process group's session before stopping it and handle reused PIDs.
 - Clean up remaining workers when a launch fails after the leader exits.
 
 ## [0.5.1] - 2026-11-13

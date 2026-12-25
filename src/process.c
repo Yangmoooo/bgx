@@ -189,10 +189,11 @@ static bool cleanup_child(pid_t pid, bool released, Error *err) {
         }
         if (reaped) {
             if (!released) return true;
-            bool live;
-            if (platform_group_live(pid, &live, err)) return false;
+            ProcInfo member;
+            int found = platform_group_member(pid, &member, err);
+            if (found < 0) return false;
             /* Darwin may deny the signal to a group containing only zombies. */
-            if (!live) return true;
+            if (found == 1) return true;
             if (group_error) {
                 errno = group_error;
                 syserr(err, "kill launch scope");
@@ -395,7 +396,7 @@ failed:
     return outcome;
 }
 
-Status process_inspect(const Identity *id, Error *err) {
+Status process_inspect(const Identity *id, bool *leader_alive, Error *err) {
     if (id->pid <= 1 || id->pgid != id->pid || !*id->birth || !*id->boot) {
         fail(err, "invalid process identity"); return UNKNOWN;
     }
@@ -404,22 +405,7 @@ Status process_inspect(const Identity *id, Error *err) {
     /* A different boot cannot contain this run. Do not inspect or signal its
        old PID/PGID: those numbers may now belong to unrelated processes. */
     if (strcmp(boot, id->boot)) return EXITED;
-    ProcInfo info;
-    int found = platform_process(id->pid, &info, err);
-    if (found < 0) return UNKNOWN;
-    if (!found) {
-        if (strcmp(info.birth, id->birth)) {
-            fail(err, "process start marker does not match recorded identity"); return STALE;
-        }
-        if (info.pgid != id->pgid) {
-            fail(err, "process group does not match recorded identity"); return STALE;
-        }
-        if (info.uid != geteuid()) {
-            fail(err, "effective user differs (expected %lu, found %lu)",
-                 (unsigned long)geteuid(), (unsigned long)info.uid);
-            return STALE;
-        }
-    }
+    /* A reused PID alone says nothing about a group that has already ended. */
     int probe = kill(-id->pgid, 0);
     if (bgx_test_fault("group_probe_denied")) { probe = -1; errno = EPERM; }
     bool denied = false;
@@ -430,13 +416,39 @@ Status process_inspect(const Identity *id, Error *err) {
         if (errno == ESRCH) return EXITED;
         syserr(err, "inspect process group"); return UNKNOWN;
     }
-    bool live;
-    if (platform_group_live(id->pgid, &live, err)) return UNKNOWN;
+    ProcInfo member;
+    int found = platform_group_member(id->pgid, &member, err);
+    if (found < 0) return UNKNOWN;
     /* Darwin can deny signal-zero probes on exiting/zombie-only groups.
        Successful enumeration with no live members proves completion. A denied
        probe on a live group is still unknown and must never authorize signals. */
-    if (!live) return EXITED;
+    if (found == 1) return EXITED;
     if (denied) { errno = EPERM; syserr(err, "inspect process group"); return UNKNOWN; }
+    /* setsid made the original SID equal to the PGID. All members of a
+       group share that session, including after the leader has exited. */
+    if (member.sid != id->pgid) {
+        fail(err, "process session does not match recorded identity");
+        return STALE;
+    }
+    ProcInfo leader;
+    found = platform_process(id->pid, &leader, err);
+    if (found < 0) return UNKNOWN;
+    if (!found) {
+        if (strcmp(leader.birth, id->birth)) {
+            fail(err, "process start marker does not match recorded identity"); return STALE;
+        }
+        if (leader.pgid != id->pgid || leader.sid != id->pgid) {
+            fail(err, "process group or session does not match recorded identity"); return STALE;
+        }
+    }
+    bool alive = !found && !leader.zombie;
+    uid_t owner = alive ? leader.uid : member.uid;
+    if (owner != geteuid()) {
+        fail(err, "effective user differs (expected %lu, found %lu)",
+             (unsigned long)geteuid(), (unsigned long)owner);
+        return STALE;
+    }
+    if (leader_alive) *leader_alive = alive;
     return RUNNING;
 }
 
@@ -445,7 +457,7 @@ static int wait_exit(const Identity *id, int milliseconds, Error *err) {
     if (start < 0) return syserr(err, "read monotonic clock");
     for (;;) {
         Error observation = {0};
-        Status state = process_inspect(id, &observation);
+        Status state = process_inspect(id, NULL, &observation);
         if (state == EXITED) return 0;
         if (state == STALE) return fail(err, "process identity became stale while stopping");
         int64_t now = monotonic_ms();
@@ -466,7 +478,7 @@ int process_stop(const Identity *id, Error *err) {
     const int signals[] = {SIGTERM, SIGKILL};
     const int waits[] = {5000, 2000};
     for (int step = 0; step < 2; ++step) {
-        Status state = process_inspect(id, err);
+        Status state = process_inspect(id, NULL, err);
         if (state == EXITED) return 0;
         if (state != RUNNING) return fail(err, "refuse to signal %s identity", status_name(state));
         if (kill(-id->pgid, signals[step]) && errno != ESRCH) return syserr(err, "signal process group");

@@ -94,14 +94,14 @@ LaunchResult process_start(char *const argv[], int logfd, ReleaseGuard guard, vo
 /* Whether the last launch handled an interrupt while the handshake was active. */
 bool process_launch_interrupted(void);
 int process_abort_launch(const Identity *id, Error *err);
-Status process_inspect(const Identity *id, Error *err);
+Status process_inspect(const Identity *id, bool *leader_alive, Error *err);
 int process_stop(const Identity *id, Error *err);
 
 /* Native process observation; a zombie is not a live member of a scope. */
-typedef struct { pid_t pgid; uid_t uid; bool zombie; bool execed; char birth[80]; } ProcInfo;
+typedef struct { pid_t pgid, sid; uid_t uid; bool zombie; bool execed; char birth[80]; } ProcInfo;
 int platform_process(pid_t pid, ProcInfo *out, Error *err); /* 1: absent */
 int platform_boot(char out[80], Error *err);
-int platform_group_live(pid_t pgid, bool *live, Error *err);
+int platform_group_member(pid_t pgid, ProcInfo *member, Error *err); /* 1: no live member */
 /* False when platform_process reports an exited but unreaped child as absent;
    Darwin hides zombies from proc_pidinfo, Linux leaves them in /proc. */
 extern const bool platform_process_sees_zombies;

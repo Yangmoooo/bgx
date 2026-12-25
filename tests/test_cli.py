@@ -975,7 +975,7 @@ class BgxTest(unittest.TestCase):
                 rows = [line.split() for line in result.stdout.decode().splitlines()[1:]]
                 self.assertEqual([row[0] for row in rows], ["aaa", "bbb", "ccc"])
                 self.assertEqual(rows[0][1], "running")
-                self.assertEqual(rows[1], ["bbb", "unknown", "-", "-", "-"])
+                self.assertEqual(rows[1], ["bbb", "unknown", "-", "-", "-", "-"])
                 self.assertEqual(rows[2][1], "running")
                 self.assertIn(b"bgx: bbb:", result.stderr)
                 self.assertIn(b"invalid", result.stderr)
@@ -1021,6 +1021,7 @@ class BgxTest(unittest.TestCase):
                 self.assertEqual(fields["Status"], "running")
                 self.assertEqual(fields["Recorded PID"], str(record["process_identity"]["pid"]))
                 self.assertEqual(fields["Recorded PGID"], str(record["process_identity"]["process_group"]))
+                self.assertEqual(fields["Leader"], "running")
                 self.assertEqual(fields["Started"], expected)
                 self.assertRegex(fields["Uptime"], r"^(?:[1-9]\d*d )?\d{2}:\d{2}:\d{2}$")
                 self.assertEqual(fields["Directory"], json.dumps(str(self.cwd)))
@@ -1213,7 +1214,7 @@ class BgxTest(unittest.TestCase):
             current = self.track()["process_identity"]["pid"]
             self.assertNotEqual(current, previous)
             row = self.cli("list").stdout.decode().splitlines()[1].split()
-            self.assertEqual(row[:3], ["web", "running", str(current)])
+            self.assertEqual(row[:4], ["web", "running", str(current), str(current)])
             self.cli("stop", "web")
             self.assertTrue(self.record()["exited"])
             previous = current
@@ -1840,7 +1841,7 @@ class BgxTest(unittest.TestCase):
                 old["process_identity"]["boot_id"] = "previous-boot"
                 self.save(old)
                 row = self.cli("ls").stdout.decode().splitlines()[1].split()
-                self.assertEqual(row[:4], ["web", "exited", "-", "-"])
+                self.assertEqual(row[:5], ["web", "exited", "-", "-", "-"])
                 if operation == "stop":
                     self.cli("stop", "web")
                     self.assertEqual(self.record()["process_identity"], old["process_identity"])
@@ -1855,6 +1856,65 @@ class BgxTest(unittest.TestCase):
                     self.assertFalse(self.record()["exited"])
                 os.kill(original["process_identity"]["pid"], 0)
                 self.cli("rm", "web", "--force")
+
+    def test_exited_group_leader_keeps_group_manageable(self):
+        self.cli("start", "group", "--", "/bin/sh", "-c", "sleep 120 & echo ready $!")
+        record = self.track("group")
+        child = int(self.wait_log(b"ready", "group").split()[1])
+        leader = record["process_identity"]["pid"]
+        self.assertEqual(os.getsid(child), leader)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            state = subprocess.run(["ps", "-o", "stat=", "-p", str(leader)],
+                                   capture_output=True, timeout=1).stdout.strip()
+            if not state or state.startswith(b"Z"):
+                break
+            time.sleep(0.01)
+        else:
+            self.fail("group leader did not exit")
+
+        rows = self.cli("list", "--running").stdout.decode().splitlines()
+        self.assertEqual(rows[0].split()[:4], ["NAME", "STATUS", "PID", "PGID"])
+        self.assertEqual(rows[1].split()[:4], ["group", "running", "-", str(leader)])
+        self.assertIn(b"Leader:        exited", self.cli("info", "group").stdout)
+        self.cli("stop", "group")
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(child)],
+                               capture_output=True, timeout=1).stdout.strip()
+        self.assertTrue(not state or state.startswith(b"Z"), state)
+        self.cli("rm", "group")
+
+    def test_leaderless_group_from_another_session_is_stale(self):
+        self.cli("start", "old", "--", TRUE)
+        self.wait_exited("old")
+        # Simulate reuse of the old group number inside an unrelated session.
+        with subprocess.Popen(["/bin/sh", "-c", "sleep 120 >/dev/null 2>&1 & echo $!"],
+                              preexec_fn=os.setpgrp, stdout=subprocess.PIPE) as wrapper:
+            self.groups.add(wrapper.pid)
+            child = int(wrapper.communicate(timeout=3)[0])
+        self.assertEqual(os.getpgid(child), wrapper.pid)
+        self.assertNotEqual(os.getsid(child), wrapper.pid)
+        old = self.record("old")
+        old["process_identity"].update(pid=wrapper.pid, process_group=wrapper.pid)
+        self.save(old, "old")
+        self.assertIn(b"stale", self.cli("info", "old").stdout)
+        self.cli("stop", "old", expect=1)
+        self.cli("restart", "old", expect=1)
+        os.kill(child, 0)
+
+    def test_reused_pid_outside_vanished_group_does_not_block_reuse(self):
+        self.cli("start", "old", "--", TRUE)
+        self.wait_exited("old")
+        old = self.record("old")
+        with subprocess.Popen(["/bin/sleep", "120"]) as unrelated:
+            try:
+                self.assertNotEqual(os.getpgid(unrelated.pid), unrelated.pid)
+                old["process_identity"].update(pid=unrelated.pid, process_group=unrelated.pid)
+                self.save(old, "old")
+                self.assertIn(b"exited", self.cli("info", "old").stdout)
+                self.cli("start", "old", "--", TRUE)
+                self.assertIsNone(unrelated.poll())
+            finally:
+                unrelated.terminate()
 
     def test_uptime_shows_days_and_hours_minutes_seconds(self):
         original = self.start()
@@ -1889,7 +1949,7 @@ class BgxTest(unittest.TestCase):
                     self.assertLessEqual(seconds, max(0, after - started))
         self.save(original)
         self.cli("stop", "web")
-        self.assertEqual(self.cli("ls").stdout.decode().splitlines()[1].split()[3], "-")
+        self.assertEqual(self.cli("ls").stdout.decode().splitlines()[1].split()[4], "-")
         self.assertIn("Uptime:        -", self.cli("info", "web").stdout.decode())
 
     def test_force_remove_does_not_stop_target_and_reuse_is_independent(self):

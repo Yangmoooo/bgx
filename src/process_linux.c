@@ -75,16 +75,19 @@ int platform_process(pid_t pid, ProcInfo *out, Error *err) {
     char *end = strrchr(data, ')');
     if (!end || end[1] != ' ') { free(data); return fail(err, "malformed process stat"); }
     char *save = NULL, *field = strtok_r(end + 2, " ", &save);
-    bool have_group = false, have_birth = false, have_flags = false;
+    bool have_session = false, have_birth = false, have_flags = false;
     for (int index = 0; field; ++index, field = strtok_r(NULL, " ", &save)) {
         if (index == 0) out->zombie = field[0] == 'Z' || field[0] == 'X';
-        if (index == 2) {
+        if (index == 2 || index == 3) {
             char *tail;
             errno = 0;
             long n = strtol(field, &tail, 10);
             if (errno || *tail || n < 0 || n > INT_MAX) break;
-            out->pgid = (pid_t)n;
-            have_group = true;
+            if (index == 2) out->pgid = (pid_t)n;
+            else {
+                out->sid = (pid_t)n;
+                have_session = true;
+            }
         }
         if (index == 6) {
             /* /proc/PID/stat field 9 exposes task flags. PF_FORKNOEXEC (0x40)
@@ -105,14 +108,13 @@ int platform_process(pid_t pid, ProcInfo *out, Error *err) {
         }
     }
     free(data);
-    return have_group && have_birth && have_flags ? 0 : fail(err, "incomplete process stat");
+    return have_session && have_birth && have_flags ? 0 : fail(err, "incomplete process stat");
 }
 
-int platform_group_live(pid_t pgid, bool *live, Error *err) {
-    *live = false;
+int platform_group_member(pid_t pgid, ProcInfo *member, Error *err) {
     DIR *dir = opendir("/proc");
     if (!dir) return syserr(err, "open process table");
-    int rc = 0;
+    int rc = 1;
     for (;;) {
         errno = 0;
         struct dirent *ent = readdir(dir);
@@ -121,11 +123,17 @@ int platform_group_live(pid_t pgid, bool *live, Error *err) {
         char *end;
         long pid = strtol(ent->d_name, &end, 10);
         if (*end || pid <= 1 || pid > INT_MAX) continue;
-        if (getpgid((pid_t)pid) != pgid) continue;
+        pid_t group = getpgid((pid_t)pid);
+        if (group < 0 && errno != ESRCH) { rc = syserr(err, "inspect process group"); break; }
+        if (group != pgid) continue;
         ProcInfo info;
         int found = platform_process((pid_t)pid, &info, err);
         if (found < 0) { rc = -1; break; }
-        if (!found && info.pgid == pgid && !info.zombie) { *live = true; break; }
+        if (!found && info.pgid == pgid && !info.zombie) {
+            *member = info;
+            rc = 0;
+            break;
+        }
     }
     closedir(dir);
     return rc;
