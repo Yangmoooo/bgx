@@ -187,6 +187,38 @@ class HandshakeTest(unittest.TestCase):
         self.assertIn(b"metadata write failure", error)
         self.assert_failed()
 
+    def wait_for_unreaped_target(self):
+        target = int(self.child_pidfile.read_text())
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            status = subprocess.run(["ps", "-o", "stat=", "-p", str(target)],
+                                    capture_output=True, timeout=1).stdout.strip()
+            if status.startswith(b"Z"):
+                return
+            time.sleep(0.005)
+        self.fail("target did not become an unreaped zombie")
+
+    def test_commit_failure_kills_descendant_after_leader_exit(self):
+        program = ["/bin/sh", "-c", 'sleep 120 & echo $! > "$1"', "sh", str(self.target_pidfile)]
+        self.launch("before_commit", program, fault="save_identity")
+        self.wait_for_unreaped_target()
+        descendant = int(self.target_pidfile.read_text())
+        self.assertEqual(os.getpgid(descendant), self.record()["process_identity"]["process_group"])
+        self.child.send_signal(signal.SIGCONT)
+        self.assertIn(b"metadata write failure", self.result())
+        self.assert_failed()
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(descendant)],
+                               capture_output=True, timeout=1).stdout.strip()
+        self.assertTrue(not state or state.startswith(b"Z"), state)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS group enumeration failure")
+    def test_failed_group_query_still_cleans_up_direct_child(self):
+        self.spawn(fault="save_identity,listpids_error")
+        self.assertIn(b"cleanup", self.result())
+        self.assert_unknown()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(self.child_pidfile.read_text()), 0)
+
     def test_partial_or_invalid_exec_messages_preserve_record(self):
         for fault in ["partial_exec_error", "invalid_exec_message"]:
             with self.subTest(fault=fault):
@@ -201,16 +233,7 @@ class HandshakeTest(unittest.TestCase):
         # cannot be checked there once the target exits. The launch path must
         # still accept a fast normal exit after the EXECUTING notice.
         parent = self.launch("after_eof", [TRUE])
-        target = int(self.child_pidfile.read_text())
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            status = subprocess.run(["ps", "-o", "stat=", "-p", str(target)],
-                                    capture_output=True, timeout=1).stdout.strip()
-            if status.startswith(b"Z"):
-                break
-            time.sleep(0.005)
-        else:
-            self.fail("target did not become an unreaped zombie")
+        self.wait_for_unreaped_target()
         os.kill(parent, signal.SIGCONT)
         out, err = self.child.communicate(timeout=3)
         self.assertEqual(out, b"web\n")

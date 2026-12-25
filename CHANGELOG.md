@@ -14,6 +14,10 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `restart` accepts multiple task names and prints each successful restart.
 
+### Fixed
+
+- Clean up remaining workers when a launch fails after the leader exits.
+
 ## [0.5.1] - 2026-11-13
 
 ### Changed

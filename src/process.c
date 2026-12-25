@@ -168,8 +168,10 @@ static bool cleanup_child(pid_t pid, bool released, Error *err) {
     /* This is our unreaped child: its PID cannot have been reused. */
     siginfo_t info;
     if (child_exit_info(pid, &info, err)) return false;
-    bool group = getpgid(pid) == pid;
-    if (group && kill(-pid, SIGKILL) && errno != ESRCH) { syserr(err, "kill launch scope"); return false; }
+    /* Only a released child can have spawned descendants. READY already
+       proved setsid succeeded, even if the leader has since exited. */
+    int group_error = 0;
+    if (released && kill(-pid, SIGKILL) && errno != ESRCH) group_error = errno;
     if (kill(pid, SIGKILL) && errno != ESRCH) { syserr(err, "kill launch child"); return false; }
     int64_t now = monotonic_ms();
     if (now < 0) { syserr(err, "read cleanup clock"); return false; }
@@ -185,9 +187,18 @@ static bool cleanup_child(pid_t pid, bool released, Error *err) {
                 reaped = true;
             }
         }
-        bool live = false;
-        if (released && group && platform_group_live(pid, &live, err)) return false;
-        if (reaped && !live) return true;
+        if (reaped) {
+            if (!released) return true;
+            bool live;
+            if (platform_group_live(pid, &live, err)) return false;
+            /* Darwin may deny the signal to a group containing only zombies. */
+            if (!live) return true;
+            if (group_error) {
+                errno = group_error;
+                syserr(err, "kill launch scope");
+                return false;
+            }
+        }
         now = monotonic_ms();
         if (now < 0 || now >= deadline) { fail(err, "launch cleanup timed out"); return false; }
         struct timespec delay = {.tv_nsec = 10000000};
