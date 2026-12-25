@@ -189,22 +189,42 @@ void store_close(Store *s) {
     *s = (Store){.root = -1, .instances = -1, .locks = -1};
 }
 
-int store_lock(Store *s, const char *name, Error *err) {
+static int lock_name(Store *s, const char *name, bool create, Error *err) {
     char key[NAME_KEY_SIZE], file[NAME_KEY_SIZE + 5];
     if (name_key(name, key, err)) return -1;
     snprintf(file, sizeof(file), "%s.lock", key);
-    int fd = openat(s->locks, file, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int flags = O_RDWR | O_NOFOLLOW | O_CLOEXEC;
+    if (create) flags |= O_CREAT;
+    int fd = openat(s->locks, file, flags, 0600);
     if (fd < 0) return syserr(err, "open name lock");
     struct stat st;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1) {
         close(fd);
         return fail(err, "invalid lock file");
     }
-    if (fchmod(fd, 0600)) { close(fd); return syserr(err, "secure lock"); }
+    if (create && fchmod(fd, 0600)) { close(fd); return syserr(err, "secure lock"); }
     int rc;
     do { rc = flock(fd, LOCK_EX); } while (rc < 0 && errno == EINTR);
     if (rc < 0) { close(fd); return syserr(err, "lock name"); }
     return fd;
+}
+
+int store_lock(Store *s, const char *name, Error *err) {
+    return lock_name(s, name, true, err);
+}
+
+int store_lock_existing(Store *s, const char *name, int *lock, Error *err) {
+    /* A concurrent start or restart may hold the lock before its directory
+       exists. Wait on that lock, but only create one for an existing entry. */
+    int exists = store_exists(s, name, err);
+    if (exists < 0) return -1;
+    if (s->locks < 0) {
+        s->locks = open_dir(s->root, "locks", exists, err);
+        if (s->locks < 0) return !exists && errno == ENOENT ? 1 : -1;
+    }
+    *lock = lock_name(s, name, exists, err);
+    if (*lock < 0) return !exists && errno == ENOENT ? 1 : -1;
+    return 0;
 }
 
 static int regular_file(int dir, const char *name, int flags, struct stat *info, Error *err) {

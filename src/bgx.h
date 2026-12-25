@@ -74,6 +74,7 @@ int store_open(Store *s, bool create, Error *err); /* 1: absent */
 int store_open_locks(Store *s, Error *err); /* existing store; creates the lock directory */
 void store_close(Store *s);
 int store_lock(Store *s, const char *name, Error *err); /* owned fd or -1 */
+int store_lock_existing(Store *s, const char *name, int *lock, Error *err); /* 1: absent */
 /* published is true once the atomic rename succeeds, even if directory sync fails. */
 int store_save(Store *s, const Record *record, bool *published, Error *err);
 int store_load(Store *s, const char *name, Record *record, Error *err); /* 1: absent */

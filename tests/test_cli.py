@@ -417,10 +417,25 @@ class BgxTest(unittest.TestCase):
             os.kill(original["process_identity"]["pid"], 0)
         self.cli("stop", name)
 
-    def test_restart_missing_name_does_not_create_state(self):
-        result = self.cli("restart", "missing", expect=1)
-        self.assertIn(b"instance not found", result.stderr)
-        self.assertFalse(self.state.exists())
+    def test_missing_names_do_not_create_state_or_change_permissions(self):
+        dirs = [self.state, self.state / "instances", self.state / "locks"]
+        for count in range(len(dirs) + 1):
+            root = self.base / f"case-{count}"
+            env = dict(self.env, BGX_STATE_HOME=str(root))
+            existing = [root / path.relative_to(self.state) for path in dirs[:count]]
+            for directory in existing:
+                directory.mkdir()
+                directory.chmod(0o750)
+            for args in [("stop", "missing"), ("rm", "missing"), ("remove", "--force", "missing"),
+                         ("restart", "missing"), ("log", "missing", "--clear")]:
+                with self.subTest(layout=count, args=args):
+                    result = self.cli(*args, env=env, expect=0 if "--force" in args else 1)
+                    if "--force" not in args:
+                        self.assertIn(b"bgx: missing: instance not found", result.stderr)
+                    self.assertEqual(root.exists(), bool(existing))
+                    self.assertEqual(set(root.rglob("*")), set(existing[1:]))
+                    for directory in existing:
+                        self.assertEqual(directory.stat().st_mode & 0o777, 0o750)
 
     def test_batch_restart_preserves_working_directories_and_continues_after_error(self):
         other = self.base / "other project"
@@ -742,6 +757,7 @@ class BgxTest(unittest.TestCase):
         os.kill(stale["process_identity"]["pid"], 0)
         result = self.cli("rm", "one", "missing", "stale", "two", expect=1)
         self.assertIn(b"bgx: missing:", result.stderr)
+        self.assertFalse((self.state / "locks/missing.lock").exists())
         self.assertFalse(self.directory("one").exists())
         self.assertFalse(self.directory("two").exists())
         self.assertTrue(self.directory("stale").exists())

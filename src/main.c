@@ -453,9 +453,10 @@ static int follow_log(int fd, const uintmax_t *tail, Error *err) {
 }
 
 static int clear_log(Store *s, const char *name, Error *err) {
-    if (store_open_locks(s, err)) return -1;
-    int lock = store_lock(s, name, err);
-    if (lock < 0) return -1;
+    int lock;
+    int locked = store_lock_existing(s, name, &lock, err);
+    if (locked < 0) return -1;
+    if (locked == 1) return fail(err, "instance not found");
     Record record;
     int fd = store_log(s, name, true, &record, err);
     int rc = -1;
@@ -582,6 +583,15 @@ static int mutate_name(Store *s, const Arguments *args, const char *name, Error 
             name = generated;
         }
         bgx_test_point("before_name_lock");
+        if (command != CMD_START) {
+            int locked = store_lock_existing(s, name, &lock, err);
+            if (locked < 0) goto done;
+            if (locked == 1) {
+                rc = args->force ? 0 : fail(err, "instance not found");
+                goto done;
+            }
+            break;
+        }
         lock = store_lock(s, name, err);
         if (lock < 0) goto done;
         if (!automatic) break;
@@ -625,9 +635,9 @@ static int mutate_instances(const Arguments *args) {
         fputs("bgx: --force deletes records and logs only; no processes will be stopped; old processes may still be running.\n", stderr);
     Store s;
     Error open_error = {0};
-    int opened = store_open(&s, args->command != CMD_RESTART, &open_error);
+    int opened = store_open(&s, args->command == CMD_START, &open_error);
+    if (opened == 1 && args->force) return 0;
     if (opened == 1) fail(&open_error, "instance not found");
-    if (!opened) opened = store_open_locks(&s, &open_error);
 
     bool failed = false;
     int count = args->command == CMD_START ? 1 : args->names_argc;

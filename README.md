@@ -185,10 +185,10 @@ bgx remove web worker
 ```
 
 `restart`, `stop`, and `remove` process names in order and continue after
-individual errors. Any failure produces a nonzero exit status; completed operations
-are not rolled back. Syntax errors are rejected before any operation. `remove
---force` applies to every supplied name. `ls` and `rm` are aliases for `list` and
-`remove`.
+individual errors. Any failure produces a nonzero exit status and leaves
+completed operations in effect. Syntax errors are rejected before any operation.
+`remove --force` applies to every supplied name and succeeds for missing names.
+`ls` and `rm` are aliases for `list` and `remove`.
 
 `stop --all` and `prune` select runs before waiting for any name locks. They
 recheck each selected run under its lock and skip it if it has since been
