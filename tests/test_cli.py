@@ -2319,6 +2319,29 @@ class BgxTest(unittest.TestCase):
         self.cli("stop", "web")
         self.cli("rm", "web")
 
+    def test_record_limit_includes_final_newline(self):
+        self.cli("start", "web", "--", TRUE)
+        initial = self.track()
+        self.wait_exited()
+        self.cli("stop", "web")
+        path = self.directory() / "meta.json"
+        limit = 8 * 1024 * 1024
+        padding = limit - path.stat().st_size
+        for extra in (0, 1):
+            with self.subTest(extra=extra):
+                # The compact input fits. Saving the completion marker expands
+                # it to exactly the file limit or one byte beyond it.
+                record = dict(initial, argv=[TRUE + "x" * (padding + extra)])
+                path.write_text(json.dumps(record, separators=(",", ":"), ensure_ascii=False))
+                self.assertLess(path.stat().st_size, limit)
+                result = self.cli("stop", "web", expect=extra)
+                if extra:
+                    self.assertIn(b"record exceeds size limit", result.stderr)
+                    self.assertEqual(self.record(), record)
+                else:
+                    self.assertEqual(path.stat().st_size, limit)
+                self.assertIn(b"Would remove web", self.cli("prune", "--dry-run").stdout)
+
     def test_invalid_metadata_is_never_reset(self):
         original = self.start()
         path = self.directory() / "meta.json"

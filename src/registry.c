@@ -452,7 +452,8 @@ static int write_record_file(Store *s, const char *name, cJSON *obj, bool starte
     char *json = cJSON_Print(obj);
     if (!json) { close(dir); return fail(err, "encode record: out of memory"); }
     size_t length = strlen(json);
-    if (length > BGX_MAX_META) {
+    /* The reader counts the trailing newline in the file size. */
+    if (length >= BGX_MAX_META) {
         free(json);
         close(dir);
         return fail(err, "record exceeds size limit");
