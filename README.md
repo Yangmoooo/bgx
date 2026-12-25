@@ -291,8 +291,10 @@ use `bgx start worker -- env MODE=prod PROGRAM`, or supply it again when calling
   again to view a new execution. `--tail 0 -f` shows only new output. Observed
   truncation restarts reading at the beginning; Ctrl-C stops only the viewer.
 - Logs grow without an automatic size limit. `bgx log NAME --clear` discards
-  existing output from a running or exited task. Use it without `--tail` or
-  `--follow`. Tasks started with v0.5.1 or later keep appending to the same file.
+  existing output from a running or exited task. For `stale` or `unknown` tasks,
+  you can still read the log, but bgx refuses to clear it. Use `--clear` without
+  `--tail` or `--follow`. Tasks started with v0.5.1 or later keep appending to
+  the same file.
   If a task is still running from before v0.5.1, restart it before clearing to
   avoid gaps filled with NUL bytes.
   If a log grows back to its previous size between checks, an existing `log -f`

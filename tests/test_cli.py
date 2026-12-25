@@ -1441,6 +1441,30 @@ class BgxTest(unittest.TestCase):
         self.assertEqual((child.returncode, out, err), (0, b"", b""))
         self.assertEqual(path.read_bytes(), b"")
 
+    def test_log_clear_rechecks_identity_under_lock_and_keeps_diagnostics(self):
+        import fcntl
+        original = self.start()
+        output = self.log_path().read_bytes()
+        for state in ["stale", "unknown"]:
+            with self.subTest(state=state):
+                self.save(original)
+                changed = deepcopy(original)
+                if state == "stale":
+                    changed["process_identity"]["start_marker"] += "-wrong"
+                else:
+                    changed["launch"] = "pending"
+                with (self.state / "locks/web.lock").open("rb") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    child = self.spawn(["log", "web", "--clear"])
+                    self.wait_for_name_lock(child, lock)
+                    self.save(changed)
+                out, err = child.communicate(timeout=5)
+                self.assertEqual(self.cli("log", "web").stdout, output)
+                self.assertEqual((child.returncode, out), (1, b""))
+                self.assertIn(b"bgx: web:", err)
+                self.assertIn(state.encode(), err)
+                self.assertEqual(self.record(), changed)
+
     def test_log_clear_validates_arguments_and_files_before_truncating(self):
         log = self.make_log(b"saved output\n")
         for options in [("--clear", "--tail", "0"), ("-f", "--clear"), ("--clear", "--clear")]:

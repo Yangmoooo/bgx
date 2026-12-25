@@ -67,7 +67,7 @@ static const struct {
      "N must be a nonnegative integer; 0 prints nothing.\n"
      "-f/--follow keeps printing appended output until interrupted or the output closes.\n"
      "A follow session stays with the log opened for this execution, even after the name is reused.\n"
-     "--clear empties the current log while leaving the task alone. Use it without --tail or --follow.\n", {NULL}},
+     "--clear empties the log of a running or exited task. Use it without --tail or --follow.\n", {NULL}},
     [CMD_HELP] = {"help", "help [COMMAND]", "Show general or command-specific help.", "", {"-h", "--help"}},
     [CMD_VERSION] = {"version", "version", "Show the bgx version.", "", {"-V", "--version"}},
 };
@@ -452,17 +452,39 @@ static int follow_log(int fd, const uintmax_t *tail, Error *err) {
     }
 }
 
+static int clear_log(Store *s, const char *name, Error *err) {
+    if (store_open_locks(s, err)) return -1;
+    int lock = store_lock(s, name, err);
+    if (lock < 0) return -1;
+    Record record;
+    int fd = store_log(s, name, true, &record, err);
+    int rc = -1;
+    if (fd >= 0) {
+        Status state = task_status(&record, NULL, err);
+        if (state != RUNNING && state != EXITED)
+            fail(err, "cannot clear log for %s task; inspect it with bgx info %s", status_name(state), name);
+        else
+            rc = ftruncate(fd, 0) ? syserr(err, "clear log") : 0;
+        close(fd);
+    }
+    record_free(&record);
+    close(lock);
+    return rc;
+}
+
 static int log_instance(const Arguments *args, Error *err) {
     Store s;
     int opened = store_open(&s, false, err);
     if (opened < 0) return -1;
     if (opened == 1) return fail(err, "instance not found");
     if (args->clear_log) {
-        int rc = store_clear_log(&s, args->name, err);
+        int rc = clear_log(&s, args->name, err);
         store_close(&s);
         return rc;
     }
-    int fd = store_log(&s, args->name, err);
+    Record record;
+    int fd = store_log(&s, args->name, false, &record, err);
+    record_free(&record);
     store_close(&s);
     if (fd < 0) return -1;
     const uintmax_t *tail = args->has_tail ? &args->tail_lines : NULL;
