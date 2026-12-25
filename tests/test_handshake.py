@@ -120,6 +120,14 @@ class HandshakeTest(unittest.TestCase):
         self.cli("stop", "web", env=plain, expect=1, timeout=2)
         self.cli("rm", "web", env=plain, expect=1, timeout=2)
 
+    def test_descriptor_scan_error_prevents_launch(self):
+        marker = self.base / "executed"
+        self.spawn(["/usr/bin/touch", str(marker)], fault="readdir_fds")
+        self.assertIn(b"inspect inherited descriptors", self.result())
+        self.assertFalse(self.child_pidfile.exists())
+        self.assertFalse(marker.exists())
+        self.assert_failed()
+
     def test_killed_before_ready_is_failure(self):
         pid = self.launch("before_ready")
         os.kill(pid, signal.SIGKILL)

@@ -146,8 +146,19 @@ static int max_open_fd(Error *err) {
     DIR *dir = opendir("/dev/fd");
     if (!dir) return syserr(err, "inspect inherited descriptors");
     int highest = dirfd(dir);
-    struct dirent *ent;
-    while ((ent = readdir(dir))) {
+    if (highest < 0) {
+        syserr(err, "inspect inherited descriptors");
+        closedir(dir);
+        return -1;
+    }
+    for (;;) {
+        errno = 0;
+        struct dirent *ent = readdir(dir);
+        if (bgx_test_fault("readdir_fds")) { ent = NULL; errno = EIO; }
+        if (!ent) {
+            if (errno) highest = syserr(err, "inspect inherited descriptors");
+            break;
+        }
         char *end;
         long fd = strtol(ent->d_name, &end, 10);
         if (*ent->d_name && !*end && fd >= 0 && fd <= INT_MAX && fd > highest) highest = (int)fd;
