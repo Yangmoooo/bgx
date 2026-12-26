@@ -1,11 +1,12 @@
 # Bash 3.2+; source this file or install as bash-completion/completions/bgx.
 _bgx_complete() {
   local IFS=$' \t\n'
-  local cur=${COMP_WORDS[COMP_CWORD]} cmd=${COMP_WORDS[1]} word name rest candidate
+  local cur=${COMP_WORDS[COMP_CWORD]} cmd=${COMP_WORDS[1]} word name state rest candidate
   local i count=0 tail_value=0 has_tail=0 has_follow=0 has_force=0 has_dry_run=0
-  local selected=' ' want_names=0 header=1 has_all=0 has_running=0
+  local selected=' ' name_filter='' header=1 has_all=0 has_running=0
   local has_clear=0
-  local subcommands='start s restart stop rename list ls info log remove rm prune help version -h --help -V --version'
+  local subcommands='start s restart stop rename list ls info log remove rm prune help version'
+  local top_options='-h --help -V --version'
   local -a candidates
   COMPREPLY=()
   candidates=()
@@ -14,9 +15,15 @@ _bgx_complete() {
     [[ ${COMP_WORDS[i]} == -- ]] && return 0
   done
   if ((COMP_CWORD == 1)); then
-    candidates=($subcommands)
+    if [[ $cur == -* ]]; then candidates=($top_options)
+    else candidates=($subcommands)
+    fi
   elif [[ $cmd == help || $cmd == -h || $cmd == --help ]]; then
-    ((COMP_CWORD == 2)) && candidates=($subcommands)
+    if ((COMP_CWORD == 2)); then
+      if [[ $cur == -* ]]; then candidates=($top_options)
+      else candidates=($subcommands)
+      fi
+    fi
   else
     for ((i = 2; i < COMP_CWORD; i++)); do
       word=${COMP_WORDS[i]}
@@ -36,44 +43,89 @@ _bgx_complete() {
     done
     ((tail_value)) && return 0
     case $cmd in
-      start|s) ((count <= 1)) && candidates=(-- -h --help) ;;
+      start|s)
+        if [[ $cur == -* ]]; then
+          ((count <= 1)) && candidates=(-- -h --help)
+        elif ((count == 1)); then
+          candidates=(--)
+        fi
+        ;;
       stop)
-        candidates=(-h --help)
-        if ((!has_all)); then
-          want_names=1
-          ((count)) || candidates+=(--all)
+        if [[ $cur == -* ]]; then
+          candidates=(-h --help)
+          ((!has_all && !count)) && candidates+=(--all)
+        elif ((!has_all)); then
+          name_filter=running
         fi
         ;;
       remove|rm)
-        want_names=1; candidates=(-h --help)
-        ((has_force)) || candidates+=(--force)
+        if [[ $cur == -* ]]; then
+          candidates=(-h --help)
+          ((has_force)) || candidates+=(--force)
+        elif ((has_force)); then
+          name_filter=all
+        else
+          name_filter=exited
+        fi
         ;;
-      restart) want_names=1; candidates=(-h --help) ;;
-      rename|info|log)
-        ((count == 0)) && want_names=1
-        candidates=(-h --help)
-        if [[ $cmd == log ]] && ((!has_clear)); then
-          ((has_tail)) || candidates+=(--tail)
-          ((has_follow)) || candidates+=(-f --follow)
-          ((has_tail || has_follow)) || candidates+=(--clear)
+      restart)
+        if [[ $cur == -* ]]; then candidates=(-h --help)
+        else name_filter=usable
+        fi
+        ;;
+      rename)
+        if [[ $cur == -* ]]; then candidates=(-h --help)
+        elif ((count == 0)); then name_filter=usable
+        fi
+        ;;
+      info)
+        if [[ $cur == -* ]]; then candidates=(-h --help)
+        elif ((count == 0)); then name_filter=all
+        fi
+        ;;
+      log)
+        if [[ $cur == -* ]]; then
+          candidates=(-h --help)
+          if ((!has_clear)); then
+            ((has_tail)) || candidates+=(--tail)
+            ((has_follow)) || candidates+=(-f --follow)
+            ((has_tail || has_follow)) || candidates+=(--clear)
+          fi
+        elif ((count == 0)); then
+          if ((has_clear)); then name_filter=usable
+          else name_filter=all
+          fi
         fi
         ;;
       prune)
-        candidates=(-h --help)
-        ((has_dry_run)) || candidates+=(--dry-run)
+        if [[ $cur == -* ]]; then
+          candidates=(-h --help)
+          ((has_dry_run)) || candidates+=(--dry-run)
+        fi
         ;;
       list|ls)
-        candidates=(-h --help)
-        ((has_running)) || candidates+=(--running)
+        if [[ $cur == -* ]]; then
+          candidates=(-h --help)
+          ((has_running)) || candidates+=(--running)
+        fi
         ;;
-      version|-V|--version) candidates=(-h --help) ;;
+      version|-V|--version)
+        [[ $cur == -* ]] && candidates=(-h --help)
+        ;;
     esac
-    if ((want_names)) && [[ $cur != -* ]]; then
+    if [[ -n $name_filter ]]; then
       # Names contain no whitespace. Keep rows even when list reports a damaged
       # record and exits nonzero; stderr must not interrupt the prompt.
-      while read -r name rest; do
+      while read -r name state rest; do
         if ((header)); then header=0; continue; fi
-        [[ -n $name && $selected != *" $name "* ]] && candidates+=("$name")
+        [[ -z $name || $selected == *" $name "* ]] && continue
+        case $name_filter in
+          all) ;;
+          running) [[ $state == running ]] || continue ;;
+          exited) [[ $state == exited ]] || continue ;;
+          usable) [[ $state == running || $state == exited ]] || continue ;;
+        esac
+        candidates+=("$name")
       done < <(command "${COMP_WORDS[0]}" list 2>/dev/null)
     fi
   fi

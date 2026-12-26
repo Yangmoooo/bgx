@@ -5,6 +5,12 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Shell completion suggests options only when the current word starts with `-`,
+  and filters task names by status (`stop` completes running tasks; `remove`
+  without `--force` completes exited tasks).
+
 ## [0.6.0] - 2026-12-26
 
 ### Added

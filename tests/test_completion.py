@@ -42,13 +42,19 @@ _bgx
 class CompletionTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="bgx-completion-")
-        self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
         self.state = self.base / "state"
         self.env = dict(os.environ, BGX_STATE_HOME=str(self.state))
         self.shells = [shell for shell in ["bash", "zsh"] if shutil.which(shell)]
         if not self.shells:
+            self.temp.cleanup()
             self.skipTest("requires bash or zsh")
+
+    def tearDown(self):
+        if self.state.exists():
+            subprocess.run([str(BINARY), "stop", "--all"], env=self.env,
+                           capture_output=True, timeout=10)
+        self.temp.cleanup()
 
     def cli(self, *args):
         result = subprocess.run([str(BINARY), *args], env=self.env, capture_output=True, timeout=10)
@@ -73,12 +79,16 @@ class CompletionTest(unittest.TestCase):
 
     def test_commands_options_and_separator(self):
         commands = {"start", "s", "restart", "stop", "rename", "list", "ls", "info", "log",
-                    "remove", "rm", "prune", "help", "version", "-h", "--help", "-V", "--version"}
-        cases = [(("",), commands), (("help", ""), commands),
+                    "remove", "rm", "prune", "help", "version"}
+        top_options = {"-h", "--help", "-V", "--version"}
+        cases = [(("",), commands), (("-",), top_options),
+                 (("help", ""), commands), (("help", "-"), top_options),
                  (("--help", "re"), {"rename", "remove", "restart"}),
                  (("help", "stop", ""), set()),
-                 (("s", ""), {"--", "-h", "--help"}),
-                 (("start", "web", ""), {"--", "-h", "--help"}),
+                 (("s", ""), set()),
+                 (("s", "-"), {"--", "-h", "--help"}),
+                 (("start", "web", ""), {"--"}),
+                 (("start", "web", "-"), {"--", "-h", "--help"}),
                  (("start", "--", ""), set()),
                  (("s", "web", "--", "echo", "--"), set()),
                  (("log", "--tail", ""), set()),
@@ -86,14 +96,20 @@ class CompletionTest(unittest.TestCase):
                  (("log", "--clear", "-"), {"-h", "--help"}),
                  (("log", "--tail", "5", "-"), {"-h", "--help", "-f", "--follow"}),
                  (("log", "-f", "-"), {"-h", "--help", "--tail"}),
+                 (("rm", ""), set()),
                  (("rm", "-"), {"-h", "--help", "--force"}),
                  (("rm", "--force", "-"), {"-h", "--help"}),
+                 (("stop", ""), set()),
                  (("stop", "-"), {"-h", "--help", "--all"}),
                  (("stop", "web", "-"), {"-h", "--help"}),
-                 (("stop", "--all", ""), {"-h", "--help"}),
+                 (("stop", "--all", ""), set()),
+                 (("stop", "--all", "-"), {"-h", "--help"}),
                  (("stop", "--all", "--a"), set()),
                  (("restart", "-"), {"-h", "--help"}),
+                 (("prune", ""), set()),
+                 (("prune", "-"), {"-h", "--help", "--dry-run"}),
                  (("prune", "--dry-run", "-"), {"-h", "--help"}),
+                 (("list", ""), set()),
                  (("list", "-"), {"-h", "--help", "--running"}),
                  (("ls", "--r"), {"--running"}),
                  (("list", "--running", "-"), {"-h", "--help"}),
@@ -104,25 +120,36 @@ class CompletionTest(unittest.TestCase):
                     self.assertEqual(self.complete(shell, *args), expected)
         self.assertFalse(self.state.exists())
 
-    def test_names_multiple_operands_and_rename_destination(self):
+    def test_names_status_filtering_and_options_separation(self):
         self.make_runs()
-        cases = [(("stop", "w"), {"web", "worker"}),
-                 (("restart", "w"), {"web", "worker"}),
-                 (("restart", "web", "w"), {"worker"}),
-                 (("restart", "web", "worker", "w"), set()),
-                 (("info", "W"), {"Web"}),
-                 (("rename", "w"), {"web", "worker"}),
-                 (("rename", "web", "w"), set()),
-                 (("info", "web", "w"), set()),
-                 (("log", "web", "w"), set()),
-                 (("start", "w"), set()),
-                 (("stop", "web", "w"), {"worker"}),
-                 (("stop", "--all", "w"), set()),
-                 (("remove", "--force", "web", "w"), {"worker"}),
-                 (("rm", "Web", "web", "w"), {"worker"}),
-                 (("log", "--tail", "5", "w"), {"web", "worker"}),
-                 (("log", "--clear", "w"), {"web", "worker"}),
-                 (("stop", "s"), {"stop"})]
+        self.cli("start", "live", "--", "/bin/sleep", "120")
+        self.cli("start", "live2", "--", "/bin/sleep", "120")
+        cases = [
+            # Empty prefix completes names only (never -h/--help/--all/--force).
+            (("stop", ""), {"live", "live2"}),
+            (("stop", "l"), {"live", "live2"}),
+            (("stop", "live", ""), {"live2"}),
+            (("stop", "w"), set()),  # Exited tasks are omitted for stop.
+            (("stop", "--all", ""), set()),
+            (("rm", ""), {"web", "Web", "worker", "stop"}),
+            (("rm", "l"), set()),  # Running tasks are omitted for rm without --force.
+            (("remove", "--force", ""), {"web", "Web", "worker", "stop", "live", "live2"}),
+            (("remove", "--force", "web", "w"), {"worker"}),
+            (("rm", "Web", "web", "w"), {"worker"}),
+            (("restart", ""), {"web", "Web", "worker", "stop", "live", "live2"}),
+            (("restart", "w"), {"web", "worker"}),
+            (("restart", "web", "w"), {"worker"}),
+            (("restart", "web", "worker", "w"), set()),
+            (("rename", "w"), {"web", "worker"}),
+            (("rename", "web", "w"), set()),
+            (("info", "W"), {"Web"}),
+            (("info", "web", "w"), set()),
+            (("log", "web", "w"), set()),
+            (("start", "w"), set()),
+            (("log", "--tail", "5", "w"), {"web", "worker"}),
+            (("log", "--clear", "w"), {"web", "worker"}),
+            (("rm", "s"), {"stop"}),
+        ]
         before = {str(p): p.read_bytes() for p in self.state.rglob("*") if p.is_file()}
         for shell in self.shells:
             for args, expected in cases:
@@ -133,21 +160,27 @@ class CompletionTest(unittest.TestCase):
     def test_names_refresh_after_rename_and_removal(self):
         self.make_runs()
         for shell in self.shells:
-            self.assertEqual(self.complete(shell, "stop", "w"), {"web", "worker"})
+            self.assertEqual(self.complete(shell, "rm", "w"), {"web", "worker"})
         self.cli("rename", "web", "renamed")
         self.cli("rm", "worker")
         for shell in self.shells:
-            self.assertEqual(self.complete(shell, "stop", "w"), set())
-            self.assertEqual(self.complete(shell, "stop", "r"), {"renamed"})
+            self.assertEqual(self.complete(shell, "rm", "w"), set())
+            self.assertEqual(self.complete(shell, "rm", "r"), {"renamed"})
 
     def test_partial_list_and_configured_state(self):
         self.make_runs()
         (self.state / "instances/wrong.name").mkdir()
         (self.state / "instances/web/meta.json").write_text("{broken")
         for shell in self.shells:
-            self.assertEqual(self.complete(shell, "rm", "w"), {"web", "worker"})
+            # Damaged record is unknown: included in info/log/rm --force, skipped by plain rm/restart/log --clear.
+            self.assertEqual(self.complete(shell, "rm", "w"), {"worker"})
+            self.assertEqual(self.complete(shell, "rm", "--force", "w"), {"web", "worker"})
+            self.assertEqual(self.complete(shell, "info", "w"), {"web", "worker"})
+            self.assertEqual(self.complete(shell, "log", "w"), {"web", "worker"})
+            self.assertEqual(self.complete(shell, "log", "--clear", "w"), {"worker"})
+            self.assertEqual(self.complete(shell, "restart", "w"), {"worker"})
             other = self.base / "other-state"
-            self.assertEqual(self.complete(shell, "stop", "w",
+            self.assertEqual(self.complete(shell, "rm", "w",
                                            env=dict(self.env, BGX_STATE_HOME=str(other))), set())
             self.assertFalse(other.exists())
 
