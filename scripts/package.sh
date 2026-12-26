@@ -18,7 +18,7 @@ version=${tag#v}
 mkdir -p dist
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-cp README.md CHANGELOG.md "$stage/"
+cp LICENSE README.md CHANGELOG.md "$stage/"
 cp vendor/cjson/LICENSE "$stage/cJSON-LICENSE"
 cp -R completions "$stage/"
 
@@ -27,7 +27,7 @@ for arch in amd64 arm64; do
     amd64) cpu=x86_64 ;;
     arm64) cpu=aarch64 ;;
   esac
-  make CC='bash scripts/zig-cc.sh' MODE=release TESTING=0 BUILD="$stage" VERSION="$version" \
+  make CC='bash scripts/zig-cc.sh' MODE=release BUILD="$stage" VERSION="$version" \
     TARGET_OS="$target_os" TARGET_ARCH="$arch" \
     CFLAGS='-std=c17 -Os -Wall -Wextra -Wpedantic -Werror' \
     LDFLAGS= build
@@ -39,6 +39,6 @@ for arch in amd64 arm64; do
     [[ $("$stage/bgx" --version) == "bgx $version" ]]
   fi
   archive="dist/bgx-${target_os}-${arch}.tar.gz"
-  tar -czf "$archive" -C "$stage" bgx README.md CHANGELOG.md cJSON-LICENSE completions
+  tar -czf "$archive" -C "$stage" bgx LICENSE README.md CHANGELOG.md cJSON-LICENSE completions
   echo "$archive"
 done

@@ -46,13 +46,14 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y zsh
       - name: Validate scripts and release notes
         run: |
-          bash -n scripts/zig-cc.sh scripts/release-notes.sh scripts/package.sh scripts/version.sh
-          bash -n completions/bgx.bash
+          for script in scripts/*.sh completions/bgx.bash; do
+            bash -n "$script"
+          done
           zsh -n completions/_bgx
           if [[ $RELEASE_TAG != dev ]]; then
             bash scripts/release-notes.sh "$RELEASE_TAG" > /dev/null
           fi
-      - name: Production, fault-injection, and sanitizer tests
+      - name: Release and sanitizer tests
         run: make check VERSION="${RELEASE_TAG#v}"
       - name: Build packages
         run: bash scripts/package.sh "$RELEASE_TAG" "$PLATFORM"
@@ -63,7 +64,7 @@ jobs:
           for arch in amd64 arm64; do
             mkdir "$verify_dir/$arch"
             tar -xzf "dist/bgx-$PLATFORM-$arch.tar.gz" -C "$verify_dir/$arch"
-            for file in bgx README.md CHANGELOG.md cJSON-LICENSE completions/bgx.bash completions/_bgx; do
+            for file in bgx LICENSE README.md CHANGELOG.md cJSON-LICENSE completions/bgx.bash completions/_bgx; do
               test -s "$verify_dir/$arch/$file"
             done
             test -x "$verify_dir/$arch/bgx"
