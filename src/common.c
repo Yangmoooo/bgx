@@ -170,43 +170,42 @@ int parse_time(const char *s, time_t *out) {
     return 0;
 }
 
-void print_arg(FILE *out, const char *arg) {
-    bool quote = !*arg;
+static bool needs_quoting(const char *arg) {
+    if (!*arg) return true;
     for (const unsigned char *p = (const unsigned char *)arg; *p; ++p)
-        if (*p <= 32 || *p == 127 || *p == '"' || *p == '\\' || *p == '\'') quote = true;
-    if (!quote) { fputs(arg, out); return; }
+        if (*p <= 32 || *p == 127 || *p == '"' || *p == '\\' || *p == '\'') return true;
+    return false;
+}
+
+static size_t escape_byte(unsigned char c, char out[7]) {
+    if (c == '"' || c == '\\') { out[0] = '\\'; out[1] = (char)c; return 2; }
+    if (c < 32 || c == 127) return (size_t)snprintf(out, 7, "\\u%04x", (unsigned)c);
+    out[0] = (char)c;
+    return 1;
+}
+
+void print_arg(FILE *out, const char *arg) {
+    if (!needs_quoting(arg)) { fputs(arg, out); return; }
     fputc('"', out);
     for (const unsigned char *p = (const unsigned char *)arg; *p; ++p) {
-        if (*p == '"' || *p == '\\') { fputc('\\', out); fputc(*p, out); }
-        else if (*p < 32 || *p == 127) fprintf(out, "\\u%04x", (unsigned)*p);
-        else fputc(*p, out);
+        char escaped[7];
+        fwrite(escaped, 1, escape_byte(*p, escaped), out);
     }
     fputc('"', out);
 }
 
 void format_arg(const char *arg, char *out, size_t size) {
     if (!size) return;
-    bool quote = !*arg;
-    for (const unsigned char *p = (const unsigned char *)arg; *p; ++p)
-        if (*p <= 32 || *p == 127 || *p == '"' || *p == '\\' || *p == '\'') quote = true;
-    size_t used = 0;
-    if (!quote) {
-        snprintf(out, size, "%s", arg);
-        return;
-    }
+    if (!needs_quoting(arg)) { snprintf(out, size, "%s", arg); return; }
     if (size < 3) { out[0] = 0; return; }
+    size_t used = 0;
     out[used++] = '"';
-    for (const unsigned char *p = (const unsigned char *)arg; *p && used + 2 < size; ++p) {
-        if (*p == '"' || *p == '\\') {
-            if (used + 3 >= size) break;
-            out[used++] = '\\';
-            out[used++] = (char)*p;
-        } else if (*p < 32 || *p == 127) {
-            if (used + 7 >= size) break;
-            used += (size_t)snprintf(out + used, size - used, "\\u%04x", (unsigned)*p);
-        } else {
-            out[used++] = (char)*p;
-        }
+    for (const unsigned char *p = (const unsigned char *)arg; *p; ++p) {
+        char escaped[7];
+        size_t len = escape_byte(*p, escaped);
+        if (used + len + 2 > size) break; /* Reserve room for closing '"' and NUL. */
+        memcpy(out + used, escaped, len);
+        used += len;
     }
     out[used++] = '"';
     out[used] = 0;
