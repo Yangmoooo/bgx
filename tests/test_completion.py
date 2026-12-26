@@ -61,13 +61,13 @@ class CompletionTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
 
-    def complete(self, shell, *args, env=None):
+    def complete(self, shell, *args, env=None, cwd=None):
         script = BASH if shell == "bash" else ZSH
         path = ROOT / "completions/bgx.bash" if shell == "bash" else ROOT / "completions"
         flags = ["--noprofile", "--norc"] if shell == "bash" else ["-f"]
         result = subprocess.run([shutil.which(shell), *flags, "-c", script, "completion-test",
                                  str(path), str(BINARY), *args], env=env or self.env,
-                                capture_output=True, text=True, timeout=5)
+                                cwd=cwd, capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, (shell, args, result.stderr))
         self.assertEqual(result.stderr, "", (shell, args))
         return set(result.stdout.splitlines())
@@ -86,9 +86,15 @@ class CompletionTest(unittest.TestCase):
                  (("--help", "re"), {"rename", "remove", "restart"}),
                  (("help", "stop", ""), set()),
                  (("s", ""), set()),
-                 (("s", "-"), {"--", "-h", "--help"}),
+                 (("s", "-"), {"--", "-h", "--help", "-r", "--replace", "-C", "--cwd"}),
+                 (("start", "-r", "-"), {"--", "-h", "--help", "-C", "--cwd"}),
+                 (("start", "-C", "/tmp", "-"), {"--", "-h", "--help", "-r", "--replace"}),
+                 (("start", "-r", "-C", "/tmp", "-"), {"--", "-h", "--help"}),
                  (("start", "web", ""), {"--"}),
-                 (("start", "web", "-"), {"--", "-h", "--help"}),
+                 (("start", "web", "-"), {"--", "-h", "--help", "-r", "--replace", "-C", "--cwd"}),
+                 (("start", "-r", "web", ""), {"--"}),
+                 (("start", "-C", "/tmp", "web", ""), {"--"}),
+                 (("start", "web", "--replace", ""), {"--"}),
                  (("start", "--", ""), set()),
                  (("s", "web", "--", "echo", "--"), set()),
                  (("log", "--tail", ""), set()),
@@ -146,6 +152,9 @@ class CompletionTest(unittest.TestCase):
             (("info", "web", "w"), set()),
             (("log", "web", "w"), set()),
             (("start", "w"), set()),
+            (("start", "-r", ""), {"web", "Web", "worker", "stop", "live", "live2"}),
+            (("start", "--replace", "l"), {"live", "live2"}),
+            (("start", "-r", "web", ""), {"--"}),
             (("log", "--tail", "5", "w"), {"web", "worker"}),
             (("log", "--clear", "w"), {"web", "worker"}),
             (("rm", "s"), {"stop"}),
@@ -183,6 +192,20 @@ class CompletionTest(unittest.TestCase):
             self.assertEqual(self.complete(shell, "rm", "w",
                                            env=dict(self.env, BGX_STATE_HOME=str(other))), set())
             self.assertFalse(other.exists())
+
+    def test_start_cwd_completes_directories(self):
+        root = self.base / "dirs"
+        (root / "alpha").mkdir(parents=True)
+        (root / "beta").mkdir()
+        (root / "note.txt").write_text("file")
+        for shell in self.shells:
+            for args, expected in [
+                (("start", "-C", ""), {"alpha", "beta"}),
+                (("start", "--cwd", "a"), {"alpha"}),
+                (("s", "web", "-C", "b"), {"beta"}),
+            ]:
+                with self.subTest(shell=shell, args=args):
+                    self.assertEqual(self.complete(shell, *args, cwd=root), expected)
 
     @unittest.skipUnless(shutil.which("zsh"), "requires zsh")
     def test_zsh_compinit_discovers_registration(self):

@@ -5,7 +5,7 @@ local IFS=$' \t\n'
 local cur=${words[CURRENT]} cmd=${words[2]} word name state rest
 local i count=0 tail_value=0 has_tail=0 has_follow=0 has_force=0 has_dry_run=0
 local selected=' ' name_filter='' header=1 has_all=0 has_running=0
-local has_clear=0
+local has_clear=0 has_replace=0 has_cwd=0 cwd_value=0
 local -a candidates subcommands top_options
 subcommands=(start s restart stop rename list ls info log remove rm prune help version)
 top_options=(-h --help -V --version)
@@ -27,8 +27,11 @@ else
   for ((i = 3; i < CURRENT; i++)); do
     word=${words[i]}
     if ((tail_value)); then tail_value=0; continue; fi
+    if ((cwd_value)); then cwd_value=0; continue; fi
     case $word in
       -h|--help) return 0 ;;
+      -r|--replace) [[ $cmd == start || $cmd == s ]] || return 0; has_replace=1 ;;
+      -C|--cwd) [[ $cmd == start || $cmd == s ]] || return 0; has_cwd=1; cwd_value=1 ;;
       --all) has_all=1 ;;
       --tail) has_tail=1; tail_value=1 ;;
       -f|--follow) has_follow=1 ;;
@@ -41,10 +44,25 @@ else
     esac
   done
   ((tail_value)) && return 0
+  if ((cwd_value)); then
+    if (( $+functions[_files] )); then _files -/
+    else
+      local -a dirs
+      dirs=(${cur}*(N/))
+      (( ${#dirs} )) && compadd -- "${dirs[@]}"
+    fi
+    return 0
+  fi
   case $cmd in
     start|s)
       if [[ $cur == -* ]]; then
-        ((count <= 1)) && candidates=(-- -h --help)
+        if ((count <= 1)); then
+          candidates=(-- -h --help)
+          ((has_replace)) || candidates+=(-r --replace)
+          ((has_cwd)) || candidates+=(-C --cwd)
+        fi
+      elif ((count == 0 && has_replace)); then
+        name_filter=usable
       elif ((count == 1)); then
         candidates=(--)
       fi

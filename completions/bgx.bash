@@ -4,7 +4,7 @@ _bgx_complete() {
   local cur=${COMP_WORDS[COMP_CWORD]} cmd=${COMP_WORDS[1]} word name state rest candidate
   local i count=0 tail_value=0 has_tail=0 has_follow=0 has_force=0 has_dry_run=0
   local selected=' ' name_filter='' header=1 has_all=0 has_running=0
-  local has_clear=0
+  local has_clear=0 has_replace=0 has_cwd=0 cwd_value=0
   local subcommands='start s restart stop rename list ls info log remove rm prune help version'
   local top_options='-h --help -V --version'
   local -a candidates
@@ -28,8 +28,11 @@ _bgx_complete() {
     for ((i = 2; i < COMP_CWORD; i++)); do
       word=${COMP_WORDS[i]}
       if ((tail_value)); then tail_value=0; continue; fi
+      if ((cwd_value)); then cwd_value=0; continue; fi
       case $word in
         -h|--help) return 0 ;;
+        -r|--replace) [[ $cmd == start || $cmd == s ]] || return 0; has_replace=1 ;;
+        -C|--cwd) [[ $cmd == start || $cmd == s ]] || return 0; has_cwd=1; cwd_value=1 ;;
         --all) has_all=1 ;;
         --tail) has_tail=1; tail_value=1 ;;
         -f|--follow) has_follow=1 ;;
@@ -42,10 +45,22 @@ _bgx_complete() {
       esac
     done
     ((tail_value)) && return 0
+    if ((cwd_value)); then
+      while IFS= read -r candidate; do
+        COMPREPLY+=("$candidate")
+      done < <(compgen -d -- "$cur")
+      return 0
+    fi
     case $cmd in
       start|s)
         if [[ $cur == -* ]]; then
-          ((count <= 1)) && candidates=(-- -h --help)
+          if ((count <= 1)); then
+            candidates=(-- -h --help)
+            ((has_replace)) || candidates+=(-r --replace)
+            ((has_cwd)) || candidates+=(-C --cwd)
+          fi
+        elif ((count == 0 && has_replace)); then
+          name_filter=usable
         elif ((count == 1)); then
           candidates=(--)
         fi

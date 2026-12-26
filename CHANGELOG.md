@@ -5,6 +5,13 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `start -r` / `--replace` stops an active task with the same name before
+  starting the new command.
+- `start -C` / `--cwd DIR` runs the command in `DIR` instead of the current
+  directory.
+
 ### Changed
 
 - Shell completion suggests options only when the current word starts with `-`,

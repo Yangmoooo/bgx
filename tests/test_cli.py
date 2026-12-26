@@ -2305,6 +2305,161 @@ class BgxTest(unittest.TestCase):
         self.save(stale, "stale")
         self.cli("stop", "live", "stale")
 
+    def test_start_replace_stops_running_task_and_handles_absent_exited_and_failed(self):
+        # Replace on an absent name starts normally.
+        res = self.cli("start", "--replace", "web", "--", sys.executable, "-c",
+                       "import time; print('first', flush=True); time.sleep(120)")
+        self.assertEqual((res.stdout, res.stderr), (b"web\n", b""))
+        first = self.track("web")
+        self.wait_log(b"first")
+
+        # Replace on a running task stops the old process group and discards old log.
+        with self.log_path().open("rb") as old_log:
+            res = self.cli("s", "web", "-r", "--", sys.executable, "-c",
+                           "import time; print('second', flush=True); time.sleep(120)")
+            self.assertEqual((res.stdout, res.stderr), (b"web\n", b""))
+            second = self.track("web")
+            self.wait_log(b"second")
+            self.assertNotEqual(second["process_identity"]["pid"], first["process_identity"]["pid"])
+            self.assertNotEqual(second["run_id"], first["run_id"])
+            self.assertNotEqual(os.fstat(old_log.fileno()).st_ino, self.log_path().stat().st_ino)
+            self.assertEqual(old_log.read(), b"first\n")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(first["process_identity"]["pid"], 0)
+
+        # Replace on an exited task works cleanly.
+        self.cli("stop", "web")
+        self.cli("start", "-r", "web", "--", sys.executable, "-c",
+                 "import time; print('third', flush=True); time.sleep(120)")
+        third = self.track("web")
+        self.wait_log(b"third")
+
+        # Replace refuses stale or damaged records without stopping or modifying them.
+        stale = deepcopy(third)
+        stale["process_identity"]["start_marker"] += "-wrong"
+        self.save(stale)
+        before = (self.directory() / "meta.json").read_bytes()
+        self.cli("start", "--replace", "web", "--", TRUE, expect=1)
+        self.assertEqual((self.directory() / "meta.json").read_bytes(), before)
+        os.kill(third["process_identity"]["pid"], 0)
+
+        (self.directory() / "meta.json").write_text("{broken")
+        self.cli("start", "--replace", "web", "--", TRUE, expect=1)
+        self.assertEqual((self.directory() / "meta.json").read_text(), "{broken")
+        os.kill(third["process_identity"]["pid"], 0)
+
+        # Restore valid record, then replace with a failing command: stops old run, saves failed diagnostics.
+        self.save(third)
+        result = self.cli("start", "--replace", "web", "--", str(self.base / "missing"), expect=1)
+        self.assertIn(b"bgx: web:", result.stderr)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(third["process_identity"]["pid"], 0)
+        self.assertEqual(self.record()["state"], "failed")
+        self.assertEqual(self.cli("log", "web").stdout, b"")
+        self.cli("rm", "web")
+
+    def test_start_cwd_runs_in_target_directory_and_preserves_relative_state_home(self):
+        target = self.base / "target dir"
+        target.mkdir()
+        link = self.base / "target-link"
+        link.symlink_to(target)
+        script = target / "show-cwd"
+        script.write_text("#!/bin/sh\npwd -P\n")
+        script.chmod(0o700)
+
+        # Explicit name with symlinked --cwd resolves physical cwd, runs ./script relative to it,
+        # and keeps relative BGX_STATE_HOME anchored to caller's original cwd.
+        rel_env = dict(self.env, BGX_STATE_HOME="state")
+        res = self.cli("start", "--cwd", str(link), "web", "--", "./show-cwd",
+                       cwd=self.base, env=rel_env)
+        self.assertEqual(res.stdout, b"web\n")
+        self.track("web")
+        self.wait_exited("web")
+        self.assertEqual(self.record("web")["cwd"], str(target))
+        self.assertEqual(self.cli("log", "web").stdout.decode().strip(), str(target))
+        self.assertFalse((target / "state").exists())
+
+        # Restart keeps the recorded --cwd directory.
+        self.cli("restart", "web", cwd=self.cwd, env=self.env)
+        self.track("web")
+        self.wait_exited("web")
+        self.assertEqual(self.cli("log", "web").stdout.decode().strip(), str(target))
+
+        # Automatic name with -C works too.
+        auto = self.cli("s", "-C", str(target), "--", "./show-cwd").stdout.decode().strip()
+        self.track(auto)
+        self.wait_exited(auto)
+        self.assertEqual(self.record(auto)["cwd"], str(target))
+        self.assertEqual(self.cli("log", auto).stdout.decode().strip(), str(target))
+
+        # Combine --replace and -C on a running task.
+        self.start("worker")
+        self.cli("start", "worker", "-r", "-C", str(target), "--", "./show-cwd")
+        self.track("worker")
+        self.wait_exited("worker")
+        self.assertEqual(self.record("worker")["cwd"], str(target))
+
+        # Invalid --cwd fails without creating state or stopping a running task during --replace.
+        fresh_state = self.base / "fresh-state"
+        fresh_env = dict(self.env, BGX_STATE_HOME=str(fresh_state))
+        regular = self.base / "not-a-dir"
+        regular.write_text("file")
+        for bad in [str(self.base / "no-such-dir"), str(regular)]:
+            res = self.cli("start", "--cwd", bad, "web", "--", TRUE, env=fresh_env, expect=1)
+            self.assertIn(b"enter working directory", res.stderr)
+            self.assertFalse(fresh_state.exists())
+
+        live = self.start("live")
+        before = (self.directory("live") / "meta.json").read_bytes()
+        res = self.cli("start", "--replace", "--cwd", str(self.base / "no-such-dir"),
+                       "live", "--", TRUE, expect=1)
+        self.assertIn(b"enter working directory", res.stderr)
+        self.assertEqual((self.directory("live") / "meta.json").read_bytes(), before)
+        os.kill(live["process_identity"]["pid"], 0)
+        if os.geteuid() != 0:
+            blocked = self.base / "no-exec-dir"
+            blocked.mkdir()
+            blocked.chmod(0o400)
+            try:
+                res = self.cli("start", "--replace", "-C", str(blocked), "live", "--", TRUE, expect=1)
+                self.assertIn(b"enter working directory", res.stderr)
+                os.kill(live["process_identity"]["pid"], 0)
+            finally:
+                blocked.chmod(0o700)
+        self.cli("stop", "live")
+        self.cli("prune")
+
+    def test_start_replace_and_cwd_argument_validation_and_forwarding(self):
+        for args in [
+            ("start", "--replace", "--", TRUE),
+            ("s", "-r", "--", TRUE),
+            ("start", "-r", "--replace", "web", "--", TRUE),
+            ("start", "--cwd"),
+            ("start", "--cwd", "--", TRUE),
+            ("start", "-C", "", "web", "--", TRUE),
+            ("start", "-C", str(self.cwd), "--cwd", str(self.cwd), "web", "--", TRUE),
+            ("start", "--bogus", "web", "--", TRUE),
+            ("start", "web", "-r", "extra", "--", TRUE),
+        ]:
+            with self.subTest(args=args):
+                self.cli(*args, expect=2)
+        self.assertFalse(self.state.exists())
+
+        # Help takes precedence before -- without side effects.
+        expected = self.cli("help", "start").stdout
+        for args in [("start", "--replace", "--help"), ("start", "-C", str(self.cwd), "-h")]:
+            self.assertEqual(self.cli(*args).stdout, expected)
+        self.assertFalse(self.state.exists())
+
+        # Options after -- are forwarded verbatim to the program.
+        forwarded = ["-r", "--replace", "-C", "/tmp", "--cwd", "."]
+        code = "import json,sys; print(json.dumps(sys.argv[1:]),flush=True)"
+        self.cli("start", "web", "--", sys.executable, "-c", code, *forwarded)
+        self.track("web")
+        self.wait_exited("web")
+        self.assertEqual(json.loads(self.cli("log", "web").stdout), forwarded)
+        self.cli("rm", "web")
+
     def test_inherited_file_descriptors_are_closed(self):
         import fcntl
         with open(self.base / "sentinel", "w") as file:

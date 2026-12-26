@@ -25,12 +25,13 @@ static const struct {
     const char *details;
     const char *aliases[3];
 } commands[] = {
-    [CMD_START] = {"start", "start [NAME] -- PROGRAM [ARGS...]", "Start a background command and print its name.",
+    [CMD_START] = {"start", "start [NAME] [-r|--replace] [-C|--cwd DIR] -- PROGRAM [ARGS...]", "Start a background command and print its name.",
      "Omit NAME to generate a program name plus a four-character random suffix.\n"
-     "An explicit name can be reused only after its previous run has exited; reuse discards\n"
-     "the previous record and log, even if the new command fails to start.\n"
-     "The command inherits the current directory and environment.\n"
-     "Output is logged; terminal input is disabled.\n", {"s"}},
+     "An explicit name can be reused after its previous run has exited; use -r/--replace\n"
+     "to stop a running task with the same name first. Reuse discards the previous record\n"
+     "and log, even if the new command fails to start.\n"
+     "Use -C/--cwd DIR to run in DIR instead of the current directory.\n"
+     "The command inherits the current environment. Output is logged; stdin is disabled.\n", {"s"}},
     [CMD_RESTART] = {"restart", "restart NAME [NAME...]", "Restart recorded commands under the same names.",
      "Keep the name, command, and working directory; inherit the current environment.\n"
      "Check the directory before stopping. A stop failure prevents a new launch.\n"
@@ -130,10 +131,11 @@ static void report_error(const char *name, const Error *err) {
 
 typedef struct {
     Command command;
-    bool help, force, follow, clear_log, dry_run, has_tail, all, running_only;
+    bool help, force, follow, clear_log, dry_run, has_tail, all, running_only, replace;
     Command help_command;
     const char *name;
     const char *new_name;
+    const char *cwd;
     int names_argc;
     char **names_argv; /* Validated operands, possibly interspersed with --force. */
     uintmax_t tail_lines;
@@ -166,15 +168,29 @@ static int parse_arguments(int argc, char **argv, Arguments *out, Error *err) {
         }
     }
     if (command == CMD_START) {
-        int separator = 2;
-        if (argc > 2 && strcmp(argv[2], "--")) {
-            if (argv[2][0] == '-') return fail(err, "unknown option: %s", argv[2]);
-            out->name = argv[2];
-            if (valid_name(out->name, err)) return -1;
-            separator++;
+        int separator = -1;
+        for (int i = 2; i < argc; ++i) {
+            const char *arg = argv[i];
+            if (!strcmp(arg, "--")) { separator = i; break; }
+            if (!strcmp(arg, "-r") || !strcmp(arg, "--replace")) {
+                if (out->replace) return fail(err, "duplicate option: %s", arg);
+                out->replace = true;
+            } else if (!strcmp(arg, "-C") || !strcmp(arg, "--cwd")) {
+                if (out->cwd) return fail(err, "duplicate option: %s", arg);
+                if (++i == argc || !strcmp(argv[i], "--") || !*argv[i])
+                    return fail(err, "%s requires a directory", arg);
+                out->cwd = argv[i];
+            } else if (arg[0] == '-') {
+                return fail(err, "unknown option: %s", arg);
+            } else if (!out->name) {
+                out->name = arg;
+                if (valid_name(out->name, err)) return -1;
+            } else {
+                return fail(err, "expected '--' before program");
+            }
         }
-        if (argc <= separator || strcmp(argv[separator], "--"))
-            return fail(err, "expected '--' before program");
+        if (separator < 0) return fail(err, "expected '--' before program");
+        if (out->replace && !out->name) return fail(err, "--replace requires a task name");
         if (argc <= separator + 1 || !*argv[separator + 1]) return fail(err, "missing program after '--'");
         out->program_argc = argc - separator - 1;
         out->program_argv = argv + separator + 1;
@@ -295,20 +311,6 @@ static int launch_task(Store *s, const char *name, char **argv, int argc,
     return rc;
 }
 
-static int start_locked(Store *s, const char *name, Record *record, int argc, char **argv, Error *err) {
-    if (record->name) {
-        Status state = task_status(record, NULL, err);
-        if (state == RUNNING) return fail(err, "is running; stop it before reusing its name");
-        if (state != EXITED) return unsafe_status(name, state, err);
-    }
-    char *cwd = getcwd(NULL, 0);
-    if (!cwd) return syserr(err, "get working directory");
-    int rc = record->name ? store_remove(s, name, err) : 0;
-    if (!rc) rc = launch_task(s, name, argv, argc, cwd, err);
-    free(cwd);
-    return rc;
-}
-
 static int stop_locked(Store *s, const char *name, Record *record, Error *err) {
     Status state = task_status(record, NULL, err);
     if (state == RUNNING) {
@@ -317,6 +319,26 @@ static int stop_locked(Store *s, const char *name, Record *record, Error *err) {
     if (record->state != REC_STARTED) return 0;
     record->state = REC_EXITED;
     return store_save(s, record, err);
+}
+
+static int start_locked(Store *s, const char *name, Record *record, bool replace,
+                        const char *target_cwd, int argc, char **argv, Error *err) {
+    if (record->name) {
+        Status state = task_status(record, NULL, err);
+        if (state == RUNNING) {
+            if (!replace) return fail(err, "is running; stop it before reusing its name");
+            if (target_cwd && chdir(target_cwd)) return syserr(err, "enter working directory");
+            target_cwd = NULL;
+            if (stop_locked(s, name, record, err)) return -1;
+        } else if (state != EXITED) return unsafe_status(name, state, err);
+    }
+    if (target_cwd && chdir(target_cwd)) return syserr(err, "enter working directory");
+    char *cwd = getcwd(NULL, 0);
+    if (!cwd) return syserr(err, "get working directory");
+    int rc = record->name ? store_remove(s, name, err) : 0;
+    if (!rc) rc = launch_task(s, name, argv, argc, cwd, err);
+    free(cwd);
+    return rc;
 }
 
 static int remove_locked(Store *s, const char *name, Record *record, Error *err) {
@@ -329,7 +351,7 @@ static int remove_locked(Store *s, const char *name, Record *record, Error *err)
 static int restart_locked(Store *s, const char *name, Record *record, Error *err) {
     if (chdir(record->cwd)) return syserr(err, "enter recorded working directory");
     if (stop_locked(s, name, record, err)) return -1;
-    return start_locked(s, name, record, (int)record->argc, record->argv, err);
+    return start_locked(s, name, record, false, NULL, (int)record->argc, record->argv, err);
 }
 
 static int seek_tail(int fd, off_t end, uintmax_t lines, off_t *start, Error *err) {
@@ -585,7 +607,8 @@ static int mutate_name(Store *s, const Arguments *args, const char *name, Error 
         int loaded = store_load(s, name, &record, err);
         if (loaded < 0) rc = -1;
         else if (command == CMD_START)
-            rc = start_locked(s, name, &record, args->program_argc, args->program_argv, err);
+            rc = start_locked(s, name, &record, args->replace, args->cwd,
+                              args->program_argc, args->program_argv, err);
         else if (loaded == 1) fail(err, "instance not found");
         else if (command == CMD_RESTART) rc = restart_locked(s, name, &record, err);
         else if (command == CMD_STOP) rc = stop_locked(s, name, &record, err);
@@ -608,6 +631,26 @@ done:
 static int mutate_instances(const Arguments *args) {
     if (args->force)
         fputs("bgx: --force deletes records and logs only; no processes will be stopped; old processes may still be running.\n", stderr);
+    if (args->command == CMD_START && args->cwd) {
+        Error cwd_err = {0};
+        struct stat st;
+        if (stat(args->cwd, &st)) {
+            syserr(&cwd_err, "enter working directory");
+            report_error(args->name, &cwd_err);
+            return 1;
+        }
+        if (!S_ISDIR(st.st_mode)) {
+            errno = ENOTDIR;
+            syserr(&cwd_err, "enter working directory");
+            report_error(args->name, &cwd_err);
+            return 1;
+        }
+        if (access(args->cwd, X_OK)) {
+            syserr(&cwd_err, "enter working directory");
+            report_error(args->name, &cwd_err);
+            return 1;
+        }
+    }
     Store s;
     Error open_error = {0};
     int opened = store_open(&s, args->command == CMD_START ? STORE_CREATE : STORE_WRITE, &open_error);

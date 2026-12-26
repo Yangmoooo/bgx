@@ -64,7 +64,7 @@ Completion files live in `completions/` (both in release archives and after
 
 | Command | Alias | Description |
 | --- | --- | --- |
-| `bgx start [NAME] -- PROGRAM [ARGS...]` | `s` | Start a command and print its name |
+| `bgx start [NAME] [-r] [-C DIR] -- PROGRAM [ARGS...]` | `s` | Start a command (`-r`/`--replace` stops an active task first; `-C`/`--cwd` sets working dir) |
 | `bgx restart NAME [NAME...]` | | Rerun recorded command(s) in their recorded working directory |
 | `bgx list [--running]` | `ls` | Show status, PID, PGID, uptime, and command |
 | `bgx info NAME` | | Show full metadata, process IDs, diagnostics, and log path |
@@ -99,7 +99,8 @@ bgx start worker -- env MODE=prod python3 worker.py      # persisted for restart
   service readiness.
 - **Names & reuse**: names are case-sensitive (1–128 ASCII letters, digits, `_`,
   `-`). Omitting `NAME` generates one like `python3-k7m2`. Reusing an exited
-  name or running `restart` discards the old record and log.
+  name, passing `-r`/`--replace`, or running `restart` discards the old record
+  and log.
 - **Process stopping**: `stop` sends `SIGTERM` to the task's process group
   (escalating to `SIGKILL` after 5s) after verifying boot ID, session, and user.
   Processes that leave the group are outside `bgx`'s control.
