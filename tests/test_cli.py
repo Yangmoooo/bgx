@@ -2223,6 +2223,88 @@ class BgxTest(unittest.TestCase):
         self.cli("start", "quick", "--", "/bin/echo", "ok", env=env)
         self.assertTrue((self.base / "home" / ".local/state/bgx/instances/quick/meta.json").exists())
 
+    def test_info_shows_log_size_and_handles_missing_or_symlink_log(self):
+        path = self.make_log(b"")
+        cases = [
+            (b"", "0 B"),
+            (b"hello\n", "6 B"),
+            (b"x" * 1023, "1023 B"),
+            (b"x" * 1024, "1.0 KiB"),
+            (b"x" * 1536, "1.5 KiB"),
+            (b"x" * (1024 * 1024), "1.0 MiB"),
+        ]
+        for payload, expected in cases:
+            with self.subTest(expected=expected):
+                path.write_bytes(payload)
+                fields = {key: value.strip() for key, value in
+                          (line.split(":", 1) for line in self.cli("info", "web").stdout.decode().splitlines())}
+                self.assertEqual(fields["Log size"], expected)
+        outside = self.base / "target.log"
+        outside.write_bytes(b"outside")
+        path.unlink()
+        fields = {key: value.strip() for key, value in
+                  (line.split(":", 1) for line in self.cli("info", "web").stdout.decode().splitlines())}
+        self.assertEqual(fields["Log size"], "-")
+        path.symlink_to(outside)
+        fields = {key: value.strip() for key, value in
+                  (line.split(":", 1) for line in self.cli("info", "web").stdout.decode().splitlines())}
+        self.assertEqual(fields["Log size"], "-")
+
+    def test_list_colors_status_only_on_tty_and_respects_no_color(self):
+        import pty
+        self.start("live")
+        self.start("done")
+        self.cli("stop", "done")
+        stale = self.start("stale")
+        changed = deepcopy(stale)
+        changed["process_identity"]["start_marker"] += "-wrong"
+        self.save(changed, "stale")
+
+        def run_pty(extra_env):
+            master, slave = pty.openpty()
+            try:
+                env = dict(self.env, **extra_env)
+                env.pop("NO_COLOR", None) if "NO_COLOR" not in extra_env else None
+                proc = subprocess.Popen(
+                    [str(BINARY), "list"], cwd=self.cwd, env=env,
+                    stdout=slave, stderr=subprocess.PIPE,
+                )
+                os.close(slave)
+                slave = -1
+                chunks = []
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if select.select([master], [], [], 0.1)[0]:
+                        try:
+                            data = os.read(master, 4096)
+                        except OSError:
+                            break
+                        if not data:
+                            break
+                        chunks.append(data)
+                    elif proc.poll() is not None:
+                        break
+                _, err = proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode, 0, err)
+                return b"".join(chunks).replace(b"\r\n", b"\n")
+            finally:
+                if slave >= 0:
+                    os.close(slave)
+                os.close(master)
+
+        plain = self.cli("list").stdout
+        self.assertNotIn(b"\x1b[", plain)
+        colored = run_pty({"TERM": "xterm-256color"})
+        self.assertIn(b"\x1b[32mrunning  \x1b[0m", colored)
+        self.assertIn(b"\x1b[2mexited   \x1b[0m", colored)
+        self.assertIn(b"\x1b[31mstale    \x1b[0m", colored)
+        no_color = run_pty({"TERM": "xterm-256color", "NO_COLOR": "1"})
+        self.assertEqual(no_color, plain)
+        dumb = run_pty({"TERM": "dumb"})
+        self.assertEqual(dumb, plain)
+        self.save(stale, "stale")
+        self.cli("stop", "live", "stale")
+
     def test_inherited_file_descriptors_are_closed(self):
         import fcntl
         with open(self.base / "sentinel", "w") as file:

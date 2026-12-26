@@ -471,11 +471,39 @@ static void format_uptime(time_t started, char out[32]) {
         snprintf(out, 32, "%02lld:%02lld:%02lld", hours, minutes, seconds % 60);
 }
 
+static void format_size(off_t bytes, char out[32]) {
+    if (bytes < 0) { strcpy(out, "-"); return; }
+    if (bytes < 1024) { snprintf(out, 32, "%lld B", (long long)bytes); return; }
+    static const char *const units[] = {"KiB", "MiB", "GiB", "TiB"};
+    double value = (double)bytes / 1024.0;
+    size_t unit = 0;
+    while (value >= 1023.95 && unit + 1 < sizeof(units) / sizeof(units[0])) {
+        value /= 1024.0;
+        unit++;
+    }
+    snprintf(out, 32, "%.1f %s", value, units[unit]);
+}
+
+static bool use_color(void) {
+    if (!isatty(STDOUT_FILENO)) return false;
+    const char *no_color = getenv("NO_COLOR");
+    if (no_color && *no_color) return false;
+    const char *term = getenv("TERM");
+    return term && *term && strcmp(term, "dumb") != 0;
+}
+
+static void print_status_col(Status state, bool color) {
+    const char *text = status_name(state);
+    if (!color) { printf("%-9s", text); return; }
+    const char *code = state == RUNNING ? "\033[32m" : state == EXITED ? "\033[2m" : "\033[31m";
+    printf("%s%-9s\033[0m", code, text);
+}
+
 static int print_info(const Record *record, const char *log_path, Error *err) {
     Error observation = {0};
     bool leader_alive = false;
     Status state = task_status(record, &leader_alive, &observation);
-    char pid[32] = "-", pgid[32] = "-", uptime[32] = "-", started[64];
+    char pid[32] = "-", pgid[32] = "-", uptime[32] = "-", log_size[32] = "-", started[64];
     struct tm local;
     if (!localtime_r(&record->started, &local) ||
         !strftime(started, sizeof(started), "%Y-%m-%d %H:%M:%S %z", &local))
@@ -485,6 +513,9 @@ static int print_info(const Record *record, const char *log_path, Error *err) {
         snprintf(pgid, sizeof(pgid), "%ld", (long)record->identity.pgid);
     }
     if (state == RUNNING) format_uptime(record->started, uptime);
+    struct stat log_st;
+    if (!lstat(log_path, &log_st) && S_ISREG(log_st.st_mode))
+        format_size(log_st.st_size, log_size);
     printf("%-14s %s\n", "Name:", record->name);
     printf("%-14s %s\n", "Status:", status_name(state));
     printf("%-14s %s\n", "Launch:", record->state == REC_FAILED ? "failed" : "started");
@@ -498,6 +529,7 @@ static int print_info(const Record *record, const char *log_path, Error *err) {
     info_value("Directory:", record->cwd);
     info_argv("Command:", (const char *const *)record->argv, record->argc);
     info_value("Log:", log_path);
+    printf("%-14s %s\n", "Log size:", log_size);
     if (*record->error) info_value("Error:", record->error);
     return fflush(stdout) ? syserr(err, "write output") : 0;
 }
@@ -775,10 +807,14 @@ static int list_instances(bool running_only, Error *err) {
     bool incomplete = false;
     int rc = load_snapshot(&s, report_error, &entries, &count, &incomplete, err);
     store_close(&s); /* Release shared lock before inspecting processes. */
+    bool color = use_color();
     for (size_t i = 0; !rc && i < count; ++i) {
         if (!entries[i].loaded) {
-            if (!running_only)
-                printf("%-24s %-9s %-8s %-8s %-14s %s\n", entries[i].name, status_name(UNKNOWN), "-", "-", "-", "-");
+            if (!running_only) {
+                printf("%-24s ", entries[i].name);
+                print_status_col(UNKNOWN, color);
+                printf(" %-8s %-8s %-14s %s\n", "-", "-", "-", "-");
+            }
             report_error(entries[i].name, &entries[i].load_error);
             incomplete = true;
             continue;
@@ -794,7 +830,9 @@ static int list_instances(bool running_only, Error *err) {
             snprintf(pgid, sizeof(pgid), "%ld", (long)task->identity.pgid);
             format_uptime(task->started, uptime);
         }
-        printf("%-24s %-9s %-8s %-8s %-14s ", entries[i].name, status_name(state), pid, pgid, uptime);
+        printf("%-24s ", entries[i].name);
+        print_status_col(state, color);
+        printf(" %-8s %-8s %-14s ", pid, pgid, uptime);
         for (size_t j = 0; j < task->argc; ++j) {
             if (j) fputc(' ', stdout);
             print_arg(stdout, task->argv[j]);
