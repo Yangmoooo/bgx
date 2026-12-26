@@ -352,6 +352,8 @@ make debug      # Debug binary: build/debug/bgx
 make test       # Integration tests
 make sanitize   # ASan/UBSan checks
 make check      # Release and ASan/UBSan test suites
+make linux-test # Run Linux test suite via Apple container on macOS (native on Linux)
+make linux-check # Run full Linux check suite via Apple container on macOS (native on Linux)
 make clean      # Remove build/ and dist/, not task data
 make TARGET_OS=linux TARGET_ARCH=arm64 BUILD=build/linux-arm64
 make release TAG=vX.Y.Z

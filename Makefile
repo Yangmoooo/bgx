@@ -25,7 +25,7 @@ LDLIBS += -lm
 SOURCES = src/main.c src/common.c src/registry.c src/process.c src/process_$(TARGET_OS).c vendor/cjson/cJSON.c
 
 .DEFAULT_GOAL := build
-.PHONY: build debug test sanitize check release install uninstall clean FORCE
+.PHONY: build debug test sanitize check linux-test linux-check release install uninstall clean FORCE
 
 build: $(BUILD)/bgx
 
@@ -48,11 +48,17 @@ FORCE:
 test: build
 	BGX_BIN=$(abspath $(BUILD)/bgx) $(PYTHON) -m unittest discover -s tests -v
 
+SANITIZE_BUILD ?= build/sanitize
 sanitize:
-	$(MAKE) MODE=debug CC="$(SANITIZER_CC)" BUILD=build/sanitize TARGET_OS=$(shell uname -s | tr A-Z a-z) TARGET_ARCH=$(shell uname -m) CFLAGS='-O1 -g -std=c17 -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-omit-frame-pointer' LDFLAGS='-fsanitize=address,undefined' test
+	$(MAKE) MODE=debug CC="$(SANITIZER_CC)" BUILD=$(SANITIZE_BUILD) TARGET_OS=$(shell uname -s | tr A-Z a-z) TARGET_ARCH=$(shell uname -m) CFLAGS='-O1 -g -std=c17 -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-omit-frame-pointer' LDFLAGS='-fsanitize=address,undefined' test
 
 check: test sanitize
 
+linux-test:
+	bash scripts/linux-check.sh test
+
+linux-check:
+	bash scripts/linux-check.sh check
 
 release:
 	bash scripts/package.sh "$(TAG)"
