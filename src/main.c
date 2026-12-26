@@ -1,4 +1,5 @@
 #include "bgx.h"
+#include "cJSON.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -46,14 +47,15 @@ static const struct {
     [CMD_RENAME] = {"rename", "rename OLD NEW", "Rename a run, keeping its process and log.",
      "The new name must be unused. The old name stops working after a successful rename.\n"
      "Running and exited runs can be renamed; stale, unknown, and invalid records are refused.\n", {NULL}},
-    [CMD_LIST] = {"list", "list [--running]", "List background commands and their status.",
+    [CMD_LIST] = {"list", "list [--running] [--json | -q|--quiet]", "List background commands and their status.",
      "Show name, status, leader PID, process group ID (PGID), uptime, and command.\n"
      "A running group with an exited leader shows '-' for PID.\n"
-     "--running shows only tasks confirmed to be running.\n", {"ls"}},
-    [CMD_INFO] = {"info", "info NAME", "Show a task's record and current status.",
+     "--running shows only tasks confirmed to be running.\n"
+     "--json outputs a JSON array; -q/--quiet prints only task names.\n", {"ls"}},
+    [CMD_INFO] = {"info", "info NAME [--json]", "Show a task's record and current status.",
      "Show recorded process IDs, leader status, start time, uptime, directory, command, and log path.\n"
      "Recorded IDs are historical metadata, not proof that a process is still running.\n"
-     "Startup failures include their diagnostics.\n", {NULL}},
+     "Startup failures include their diagnostics. Use --json for machine-readable output.\n", {NULL}},
     [CMD_REMOVE] = {"remove", "remove NAME [NAME...] [--force]", "Remove run records and logs.",
      "Runs must have exited. --force applies to every name and deletes data without stopping processes.\n"
      "Process names in order, continuing after errors; any failure makes the command exit nonzero.\n", {"rm"}},
@@ -63,12 +65,13 @@ static const struct {
      "deletions are reported by name and make the command exit nonzero after other\n"
      "eligible tasks are removed.\n"
      "--dry-run lists what would be removed without changing files.\n", {NULL}},
-    [CMD_LOG] = {"log", "log NAME [--clear | [--tail N] [-f|--follow]]", "Print, follow, or clear a command's log.",
+    [CMD_LOG] = {"log", "log NAME [--clear | -p|--path | [--tail N] [-f|--follow]]", "Print, follow, locate, or clear a command's log.",
      "Print the full log by default, or the last N lines with --tail N.\n"
      "N must be a nonnegative integer; 0 prints nothing.\n"
      "-f/--follow keeps printing appended output until interrupted or the output closes.\n"
      "A follow session stays with the log opened for this execution, even after the name is reused.\n"
-     "--clear empties the log of a running or exited task. Use it without --tail or --follow.\n", {NULL}},
+     "-p/--path prints the log file's absolute path.\n"
+     "--clear empties the log of a running or exited task. Use it without --path, --tail, or --follow.\n", {NULL}},
     [CMD_HELP] = {"help", "help [COMMAND]", "Show general or command-specific help.", "", {"-h", "--help"}},
     [CMD_VERSION] = {"version", "version", "Show the bgx version.", "", {"-V", "--version"}},
 };
@@ -131,7 +134,7 @@ static void report_error(const char *name, const Error *err) {
 
 typedef struct {
     Command command;
-    bool help, force, follow, clear_log, dry_run, has_tail, all, running_only, replace;
+    bool help, force, follow, clear_log, log_path, dry_run, has_tail, all, running_only, replace, json, quiet;
     Command help_command;
     const char *name;
     const char *new_name;
@@ -214,8 +217,11 @@ static int parse_arguments(int argc, char **argv, Arguments *out, Error *err) {
         if (command == CMD_REMOVE && !strcmp(arg, "--force")) flag = &out->force;
         else if (command == CMD_STOP && !strcmp(arg, "--all")) flag = &out->all;
         else if (command == CMD_LIST && !strcmp(arg, "--running")) flag = &out->running_only;
+        else if ((command == CMD_LIST || command == CMD_INFO) && !strcmp(arg, "--json")) flag = &out->json;
+        else if (command == CMD_LIST && (!strcmp(arg, "-q") || !strcmp(arg, "--quiet"))) flag = &out->quiet;
         else if (command == CMD_PRUNE && !strcmp(arg, "--dry-run")) flag = &out->dry_run;
         else if (command == CMD_LOG && !strcmp(arg, "--clear")) flag = &out->clear_log;
+        else if (command == CMD_LOG && (!strcmp(arg, "-p") || !strcmp(arg, "--path"))) flag = &out->log_path;
         else if (command == CMD_LOG && (!strcmp(arg, "-f") || !strcmp(arg, "--follow"))) flag = &out->follow;
         if (flag) {
             if (*flag) return fail(err, "duplicate option: %s", arg);
@@ -241,6 +247,10 @@ static int parse_arguments(int argc, char **argv, Arguments *out, Error *err) {
             out->name = arg;
         }
     }
+    if (out->json && out->quiet)
+        return fail(err, "--json cannot be combined with --quiet");
+    if (out->log_path && (out->clear_log || out->has_tail || out->follow))
+        return fail(err, "--path cannot be combined with --clear, --tail, or --follow");
     if (out->clear_log && (out->has_tail || out->follow))
         return fail(err, "--clear cannot be combined with --tail or --follow");
     if (out->all) {
@@ -462,8 +472,16 @@ static int log_instance(const Arguments *args, Error *err) {
     Record record;
     int fd = store_log(&s, args->name, false, &record, err);
     record_free(&record);
+    char *path = fd >= 0 && args->log_path ? store_log_path(&s, args->name, err) : NULL;
     store_close(&s); /* Release shared lock before streaming/following. */
     if (fd < 0) return -1;
+    if (args->log_path) {
+        close(fd);
+        if (!path) return -1;
+        printf("%s\n", path);
+        free(path);
+        return fflush(stdout) ? syserr(err, "write output") : 0;
+    }
     const uintmax_t *tail = args->has_tail ? &args->tail_lines : NULL;
     int rc = args->follow ? follow_log(fd, tail, err) : print_log(fd, tail, err);
     close(fd);
@@ -561,7 +579,92 @@ static int print_info(const Record *record, const char *log_path, Error *err) {
     return fflush(stdout) ? syserr(err, "write output") : 0;
 }
 
-static int info_instance(const char *name, Error *err) {
+static bool add_json_item(cJSON *obj, const char *key, cJSON *item) {
+    if (!item) return false;
+    if (!cJSON_AddItemToObject(obj, key, item)) { cJSON_Delete(item); return false; }
+    return true;
+}
+
+static cJSON *json_string_or_null(const char *value) {
+    return value && *value ? cJSON_CreateString(value) : cJSON_CreateNull();
+}
+
+static cJSON *build_task_json(const Record *record, const char *log_path,
+                              Status state, bool leader_alive, const Error *observation) {
+    cJSON *obj = cJSON_CreateObject();
+    if (!obj) return NULL;
+    char started[32];
+    if (format_time(record->started, started)) { cJSON_Delete(obj); return NULL; }
+    cJSON *argv = cJSON_CreateArray();
+    if (!argv) { cJSON_Delete(obj); return NULL; }
+    for (size_t i = 0; i < record->argc; ++i) {
+        cJSON *item = cJSON_CreateString(record->argv[i]);
+        if (!item || !cJSON_AddItemToArray(argv, item)) {
+            cJSON_Delete(item);
+            cJSON_Delete(argv);
+            cJSON_Delete(obj);
+            return NULL;
+        }
+    }
+    cJSON *uptime = NULL;
+    if (state == RUNNING) {
+        time_t now = realtime_now();
+        long long sec = now > record->started ? (long long)(now - record->started) : 0;
+        uptime = cJSON_CreateNumber((double)sec);
+    } else {
+        uptime = cJSON_CreateNull();
+    }
+    struct stat log_st;
+    cJSON *log_size = log_path && !lstat(log_path, &log_st) && S_ISREG(log_st.st_mode)
+        ? cJSON_CreateNumber((double)log_st.st_size) : cJSON_CreateNull();
+    cJSON *reason = (state == STALE || state == UNKNOWN) && observation && observation->text[0]
+        ? cJSON_CreateString(observation->text) : cJSON_CreateNull();
+    bool ok = cJSON_AddStringToObject(obj, "name", record->name) &&
+              cJSON_AddStringToObject(obj, "status", status_name(state)) &&
+              cJSON_AddStringToObject(obj, "launch", record->state == REC_FAILED ? "failed" : "started") &&
+              cJSON_AddStringToObject(obj, "run_id", record->run_id) &&
+              add_json_item(obj, "pid", state == RUNNING && leader_alive
+                  ? cJSON_CreateNumber((double)record->identity.pid) : cJSON_CreateNull()) &&
+              add_json_item(obj, "pgid", state == RUNNING
+                  ? cJSON_CreateNumber((double)record->identity.pgid) : cJSON_CreateNull()) &&
+              add_json_item(obj, "recorded_pid", record->has_identity
+                  ? cJSON_CreateNumber((double)record->identity.pid) : cJSON_CreateNull()) &&
+              add_json_item(obj, "recorded_pgid", record->has_identity
+                  ? cJSON_CreateNumber((double)record->identity.pgid) : cJSON_CreateNull()) &&
+              add_json_item(obj, "leader_alive", state == RUNNING
+                  ? cJSON_CreateBool(leader_alive) : cJSON_CreateNull()) &&
+              cJSON_AddStringToObject(obj, "started_at", started) &&
+              add_json_item(obj, "uptime_seconds", uptime) &&
+              cJSON_AddStringToObject(obj, "cwd", record->cwd) &&
+              add_json_item(obj, "argv", argv) &&
+              add_json_item(obj, "log", json_string_or_null(log_path)) &&
+              add_json_item(obj, "log_size", log_size) &&
+              add_json_item(obj, "error", json_string_or_null(record->error)) &&
+              add_json_item(obj, "reason", reason);
+    if (!ok) { cJSON_Delete(obj); return NULL; }
+    return obj;
+}
+
+static cJSON *build_unknown_json(const char *name, const Error *load_error) {
+    cJSON *obj = cJSON_CreateObject();
+    if (!obj) return NULL;
+    bool ok = cJSON_AddStringToObject(obj, "name", name) &&
+              cJSON_AddStringToObject(obj, "status", status_name(UNKNOWN)) &&
+              add_json_item(obj, "error", json_string_or_null(load_error->text));
+    if (!ok) { cJSON_Delete(obj); return NULL; }
+    return obj;
+}
+
+static int print_json(const cJSON *root, Error *err) {
+    char *text = cJSON_Print(root);
+    if (!text) return fail(err, "out of memory");
+    fputs(text, stdout);
+    fputc('\n', stdout);
+    free(text);
+    return fflush(stdout) ? syserr(err, "write output") : 0;
+}
+
+static int info_instance(const char *name, bool json, Error *err) {
     Store s;
     int opened = store_open(&s, STORE_READ, err);
     if (opened < 0) return -1;
@@ -572,7 +675,18 @@ static int info_instance(const char *name, Error *err) {
     store_close(&s); /* Release shared lock before inspecting the process. */
     int rc = -1;
     if (loaded == 1) fail(err, "instance not found");
-    else if (!loaded && path) rc = print_info(&record, path, err);
+    else if (!loaded && path) {
+        if (json) {
+            Error observation = {0};
+            bool leader_alive = false;
+            Status state = task_status(&record, &leader_alive, &observation);
+            cJSON *obj = build_task_json(&record, path, state, leader_alive, &observation);
+            if (!obj) fail(err, "out of memory");
+            else { rc = print_json(obj, err); cJSON_Delete(obj); }
+        } else {
+            rc = print_info(&record, path, err);
+        }
+    }
     record_free(&record);
     free(path);
     return rc;
@@ -699,6 +813,7 @@ done:
 
 typedef struct {
     char *name;
+    char *log_path;
     Record record;
     bool loaded;
     Error load_error;
@@ -707,12 +822,14 @@ typedef struct {
 static void free_snapshot(SnapshotEntry *entries, size_t count) {
     for (size_t i = 0; i < count; ++i) {
         free(entries[i].name);
+        free(entries[i].log_path);
         record_free(&entries[i].record);
     }
     free(entries);
 }
 
-static int load_snapshot(Store *s, void (*report_invalid)(const char *, const Error *),
+static int load_snapshot(Store *s, bool with_log_path,
+                         void (*report_invalid)(const char *, const Error *),
                          SnapshotEntry **out_entries, size_t *out_count, bool *partial, Error *err) {
     *out_entries = NULL;
     *out_count = 0;
@@ -738,6 +855,17 @@ static int load_snapshot(Store *s, void (*report_invalid)(const char *, const Er
         int loaded = store_load(s, names[i], &entry.record, &entry.load_error);
         if (loaded == 1) { free(entry.name); continue; }
         entry.loaded = loaded == 0;
+        if (entry.loaded && with_log_path) {
+            entry.log_path = store_log_path(s, names[i], err);
+            if (!entry.log_path) {
+                free(entry.name);
+                record_free(&entry.record);
+                for (size_t j = i + 1; j < count; ++j) free(names[j]);
+                free(names);
+                free_snapshot(entries, used);
+                return -1;
+            }
+        }
         entries[used++] = entry;
     }
     free(names);
@@ -753,7 +881,7 @@ static int prune_dry_run(Error *err) {
     SnapshotEntry *entries = NULL;
     size_t count = 0, removed = 0;
     bool failed = false;
-    int rc = opened == 1 ? 0 : load_snapshot(&s, NULL, &entries, &count, NULL, err);
+    int rc = opened == 1 ? 0 : load_snapshot(&s, false, NULL, &entries, &count, NULL, err);
     store_close(&s); /* Release shared lock before inspecting processes. */
     if (!rc) {
         for (size_t i = 0; i < count; ++i) {
@@ -844,24 +972,44 @@ static int mutate_all(Command command, bool dry_run, Error *err) {
     return failed ? fail(err, "some tasks could not be pruned") : 0;
 }
 
-static int list_instances(bool running_only, Error *err) {
+static int list_instances(bool running_only, bool json, bool quiet, Error *err) {
     Store s;
     int opened = store_open(&s, STORE_READ, err);
     if (opened < 0) return -1;
-    printf("%-24s %-9s %-8s %-8s %-14s %s\n", "NAME", "STATUS", "PID", "PGID", "UPTIME", "COMMAND");
-    if (opened == 1) return fflush(stdout) ? syserr(err, "write output") : 0;
+    if (opened == 1) {
+        if (json) fputs("[]\n", stdout);
+        else if (!quiet) printf("%-24s %-9s %-8s %-8s %-14s %s\n", "NAME", "STATUS", "PID", "PGID", "UPTIME", "COMMAND");
+        return fflush(stdout) ? syserr(err, "write output") : 0;
+    }
     SnapshotEntry *entries = NULL;
     size_t count = 0;
     bool incomplete = false;
-    int rc = load_snapshot(&s, report_error, &entries, &count, &incomplete, err);
+    int rc = load_snapshot(&s, json, report_error, &entries, &count, &incomplete, err);
     store_close(&s); /* Release shared lock before inspecting processes. */
-    bool color = use_color();
+    cJSON *array = NULL;
+    if (!rc && json) {
+        array = cJSON_CreateArray();
+        if (!array) rc = fail(err, "out of memory");
+    }
+    if (!rc && !json && !quiet)
+        printf("%-24s %-9s %-8s %-8s %-14s %s\n", "NAME", "STATUS", "PID", "PGID", "UPTIME", "COMMAND");
+    bool color = !json && !quiet && use_color();
     for (size_t i = 0; !rc && i < count; ++i) {
         if (!entries[i].loaded) {
             if (!running_only) {
-                printf("%-24s ", entries[i].name);
-                print_status_col(UNKNOWN, color);
-                printf(" %-8s %-8s %-14s %s\n", "-", "-", "-", "-");
+                if (json) {
+                    cJSON *item = build_unknown_json(entries[i].name, &entries[i].load_error);
+                    if (!item || !cJSON_AddItemToArray(array, item)) {
+                        cJSON_Delete(item);
+                        rc = fail(err, "out of memory");
+                    }
+                } else if (quiet) {
+                    printf("%s\n", entries[i].name);
+                } else {
+                    printf("%-24s ", entries[i].name);
+                    print_status_col(UNKNOWN, color);
+                    printf(" %-8s %-8s %-14s %s\n", "-", "-", "-", "-");
+                }
             }
             report_error(entries[i].name, &entries[i].load_error);
             incomplete = true;
@@ -872,6 +1020,18 @@ static int list_instances(bool running_only, Error *err) {
         bool leader_alive = false;
         Status state = task_status(task, &leader_alive, &inspect_error);
         if (running_only && state != RUNNING) continue;
+        if (json) {
+            cJSON *item = build_task_json(task, entries[i].log_path, state, leader_alive, &inspect_error);
+            if (!item || !cJSON_AddItemToArray(array, item)) {
+                cJSON_Delete(item);
+                rc = fail(err, "out of memory");
+            }
+            continue;
+        }
+        if (quiet) {
+            printf("%s\n", entries[i].name);
+            continue;
+        }
         char pid[32] = "-", pgid[32] = "-", uptime[32] = "-";
         if (state == RUNNING) {
             if (leader_alive) snprintf(pid, sizeof(pid), "%ld", (long)task->identity.pid);
@@ -887,8 +1047,10 @@ static int list_instances(bool running_only, Error *err) {
         }
         fputc('\n', stdout);
     }
+    if (!rc && json) rc = print_json(array, err);
+    cJSON_Delete(array);
     free_snapshot(entries, count);
-    if (fflush(stdout) && !rc) rc = syserr(err, "write output");
+    if (!json && fflush(stdout) && !rc) rc = syserr(err, "write output");
     if (!rc && incomplete) rc = fail(err, "some instance records could not be read");
     return rc;
 }
@@ -919,9 +1081,9 @@ int main(int argc, char **argv) {
     int rc;
     switch (args.command) {
     case CMD_VERSION: printf("bgx %s\n", BGX_VERSION); return 0;
-    case CMD_LIST: rc = list_instances(args.running_only, &err); break;
+    case CMD_LIST: rc = list_instances(args.running_only, args.json, args.quiet, &err); break;
     case CMD_PRUNE: rc = mutate_all(CMD_PRUNE, args.dry_run, &err); break;
-    case CMD_INFO: rc = info_instance(args.name, &err); break;
+    case CMD_INFO: rc = info_instance(args.name, args.json, &err); break;
     case CMD_LOG: rc = log_instance(&args, &err); break;
     case CMD_STOP:
         if (!args.all) return mutate_instances(&args);

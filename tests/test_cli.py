@@ -664,7 +664,12 @@ class BgxTest(unittest.TestCase):
             ("log", "web", "-f", "--tail"), ("log", "web", "--follow", "--follow"),
             ("log", "web", "--follow=1"), ("log", "-f"), ("log", "--follow", "--tail", "1"),
             ("log", "web", "--tail", "1", "-f", "extra"),
-            ("info",), ("info", "web", "extra"), ("info", "../escape"), ("info", "web", "--json"),
+            ("info",), ("info", "web", "extra"), ("info", "../escape"), ("info", "web", "--quiet"),
+            ("info", "web", "--json", "--json"),
+            ("list", "--json", "--quiet"), ("ls", "-q", "--json"),
+            ("list", "--json", "--json"), ("list", "-q", "--quiet"),
+            ("log", "web", "--path", "--clear"), ("log", "web", "-p", "-f"),
+            ("log", "web", "--path", "--tail", "1"), ("log", "web", "-p", "--path"),
             ("restart",), ("restart", "web", "bad/name"), ("restart", "web", "--", "true"),
             ("replace", "web"), ("replace", "web", "--"), ("replace", "web", "--", ""),
             ("replace", "../escape", "--", "true"), ("replace", "web", "true"),
@@ -681,6 +686,10 @@ class BgxTest(unittest.TestCase):
         default = self.cli("ls").stdout
         self.assertIn(b"NAME", default)
         self.assertEqual(self.cli("ls", "--running").stdout, default)
+        self.assertEqual(self.cli("ls", "--json").stdout, b"[]\n")
+        self.assertEqual(self.cli("ls", "--running", "--json").stdout, b"[]\n")
+        self.assertEqual(self.cli("ls", "-q").stdout, b"")
+        self.assertEqual(self.cli("ls", "--running", "--quiet").stdout, b"")
         self.assertFalse(self.state.exists())
 
     def test_argument_errors_explain_cause_and_show_local_usage(self):
@@ -2459,6 +2468,176 @@ class BgxTest(unittest.TestCase):
         self.wait_exited("web")
         self.assertEqual(json.loads(self.cli("log", "web").stdout), forwarded)
         self.cli("rm", "web")
+
+    def test_list_json_and_quiet_modes(self):
+        live = self.start("live")
+        self.start("done")
+        self.cli("stop", "done")
+        self.cli("start", "failed", "--", str(self.base / "missing"), expect=1)
+        stale = self.start("stale")
+        changed = deepcopy(stale)
+        changed["process_identity"]["start_marker"] += "-wrong"
+        self.save(changed, "stale")
+        self.cli("start", "group", "--", "/bin/sh", "-c", "sleep 120 & echo ready $!")
+        group = self.track("group")
+        self.wait_log(b"ready", "group")
+        leader = group["process_identity"]["pid"]
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            st = subprocess.run(["ps", "-o", "stat=", "-p", str(leader)],
+                                capture_output=True, timeout=1).stdout.strip()
+            if not st or st.startswith(b"Z"):
+                break
+            time.sleep(0.01)
+        else:
+            self.fail("group leader did not exit")
+        self.start("broken")
+        self.cli("stop", "broken")
+        (self.directory("broken") / "meta.json").write_text("{broken")
+
+        # Partial list with damaged record still produces valid JSON and quiet lines, exiting 1.
+        res = self.cli("list", "--json", expect=1)
+        self.assertIn(b"bgx: broken:", res.stderr)
+        items = {item["name"]: item for item in json.loads(res.stdout)}
+        self.assertEqual(set(items), {"broken", "done", "failed", "group", "live", "stale"})
+        self.assertEqual(items["broken"]["status"], "unknown")
+        self.assertIn("invalid JSON", items["broken"]["error"])
+        self.assertEqual(items["live"]["status"], "running")
+        self.assertEqual(items["live"]["launch"], "started")
+        self.assertEqual(items["live"]["run_id"], live["run_id"])
+        self.assertEqual(items["live"]["pid"], live["process_identity"]["pid"])
+        self.assertEqual(items["live"]["pgid"], live["process_identity"]["process_group"])
+        self.assertIs(items["live"]["leader_alive"], True)
+        self.assertGreaterEqual(items["live"]["uptime_seconds"], 0)
+        self.assertEqual(items["live"]["cwd"], str(self.cwd))
+        self.assertEqual(items["live"]["log"], str(self.log_path("live")))
+        self.assertEqual(items["live"]["log_size"], self.log_path("live").stat().st_size)
+        self.assertIsNone(items["live"]["error"])
+        self.assertIsNone(items["live"]["reason"])
+
+        self.assertEqual(items["group"]["status"], "running")
+        self.assertIsNone(items["group"]["pid"])
+        self.assertEqual(items["group"]["pgid"], leader)
+        self.assertEqual(items["group"]["recorded_pid"], leader)
+        self.assertIs(items["group"]["leader_alive"], False)
+
+        self.assertEqual(items["done"]["status"], "exited")
+        self.assertIsNone(items["done"]["pid"])
+        self.assertIsNone(items["done"]["pgid"])
+        self.assertIsNone(items["done"]["leader_alive"])
+        self.assertIsNone(items["done"]["uptime_seconds"])
+
+        self.assertEqual(items["failed"]["status"], "exited")
+        self.assertEqual(items["failed"]["launch"], "failed")
+        self.assertIsNone(items["failed"]["recorded_pid"])
+        self.assertIn("execute", items["failed"]["error"])
+
+        self.assertEqual(items["stale"]["status"], "stale")
+        self.assertIn("start marker", items["stale"]["reason"])
+
+        running_json = self.cli("ls", "--running", "--json", expect=1)
+        self.assertEqual([item["name"] for item in json.loads(running_json.stdout)], ["group", "live"])
+        quiet_all = self.cli("list", "-q", expect=1)
+        self.assertEqual(quiet_all.stdout.decode().splitlines(),
+                         ["broken", "done", "failed", "group", "live", "stale"])
+        quiet_running = self.cli("ls", "--running", "--quiet", expect=1)
+        self.assertEqual(quiet_running.stdout.decode().splitlines(), ["group", "live"])
+
+        # Clean state returns exit 0 with empty stderr.
+        self.cli("rm", "broken", "--force")
+        clean = self.cli("list", "--json")
+        self.assertEqual(clean.stderr, b"")
+        self.assertEqual([item["name"] for item in json.loads(clean.stdout)],
+                         ["done", "failed", "group", "live", "stale"])
+        self.save(stale, "stale")
+        self.cli("stop", "--all")
+        self.cli("prune")
+
+    def test_info_json_handles_all_states_and_errors(self):
+        live = self.start("web")
+        for args in [("info", "web", "--json"), ("info", "--json", "web")]:
+            res = self.cli(*args)
+            self.assertEqual(res.stderr, b"")
+            data = json.loads(res.stdout)
+            self.assertEqual(data["name"], "web")
+            self.assertEqual(data["status"], "running")
+            self.assertEqual(data["launch"], "started")
+            self.assertEqual(data["run_id"], live["run_id"])
+            self.assertEqual(data["pid"], live["process_identity"]["pid"])
+            self.assertEqual(data["pgid"], live["process_identity"]["process_group"])
+            self.assertEqual(data["recorded_pid"], live["process_identity"]["pid"])
+            self.assertEqual(data["recorded_pgid"], live["process_identity"]["process_group"])
+            self.assertIs(data["leader_alive"], True)
+            self.assertEqual(data["started_at"], live["started_at"])
+            self.assertGreaterEqual(data["uptime_seconds"], 0)
+            self.assertEqual(data["cwd"], str(self.cwd))
+            self.assertEqual(data["argv"], live["argv"])
+            self.assertEqual(data["log"], str(self.log_path("web")))
+            self.assertEqual(data["log_size"], self.log_path("web").stat().st_size)
+            self.assertIsNone(data["error"])
+            self.assertIsNone(data["reason"])
+
+        self.cli("stop", "web")
+        self.log_path("web").unlink()
+        exited = json.loads(self.cli("info", "web", "--json").stdout)
+        self.assertEqual(exited["status"], "exited")
+        self.assertIsNone(exited["pid"])
+        self.assertIsNone(exited["log_size"])
+        self.assertEqual(exited["recorded_pid"], live["process_identity"]["pid"])
+
+        res = self.cli("info", "missing", "--json", expect=1)
+        self.assertEqual(res.stdout, b"")
+        self.assertIn(b"instance not found", res.stderr)
+        self.cli("rm", "web")
+
+    def test_log_path_returns_raw_absolute_path_and_validates_files(self):
+        spaced_state = self.base / "state with spaces"
+        env = dict(self.env, BGX_STATE_HOME=str(spaced_state))
+        res = self.cli("log", "--path", "missing", env=env, expect=1)
+        self.assertEqual(res.stdout, b"")
+        self.assertIn(b"instance not found", res.stderr)
+        self.assertFalse(spaced_state.exists())
+
+        self.cli("start", "web", "--", "/bin/echo", "hello-log", env=env)
+        record = json.loads((spaced_state / "instances/web/meta.json").read_text())
+        self.groups.add(record["process_identity"]["process_group"])
+        self.cli("stop", "web", env=env)
+        expected = spaced_state / "instances/web/output.log"
+        for args in [("log", "--path", "web"), ("log", "web", "-p")]:
+            res = self.cli(*args, env=env)
+            self.assertEqual(res.stderr, b"")
+            self.assertEqual(res.stdout.decode(), f"{expected}\n")
+            self.assertEqual(Path(res.stdout.decode().rstrip("\n")).read_bytes(), b"hello-log\n")
+
+        # Works on read-only state without state.lock.
+        (spaced_state / "state.lock").unlink()
+        dirs = [spaced_state, spaced_state / "instances", spaced_state / "instances/web"]
+        files = [spaced_state / "instances/web/meta.json", expected]
+        try:
+            for d in dirs:
+                d.chmod(0o500)
+            for f in files:
+                f.chmod(0o400)
+            res = self.cli("log", "web", "--path", env=env)
+            self.assertEqual(res.stdout.decode(), f"{expected}\n")
+            self.assertFalse((spaced_state / "state.lock").exists())
+        finally:
+            for d in dirs:
+                d.chmod(0o700)
+            for f in files:
+                f.chmod(0o600)
+
+        # Rejects missing log, symlinked log, and damaged metadata.
+        outside = self.base / "outside.log"
+        outside.write_text("secret")
+        expected.unlink()
+        self.assertEqual(self.cli("log", "--path", "web", env=env, expect=1).stdout, b"")
+        expected.symlink_to(outside)
+        self.assertEqual(self.cli("log", "--path", "web", env=env, expect=1).stdout, b"")
+        expected.unlink()
+        expected.write_text("ok")
+        (spaced_state / "instances/web/meta.json").write_text("{broken")
+        self.assertEqual(self.cli("log", "--path", "web", env=env, expect=1).stdout, b"")
 
     def test_inherited_file_descriptors_are_closed(self):
         import fcntl

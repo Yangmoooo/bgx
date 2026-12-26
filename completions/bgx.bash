@@ -4,7 +4,7 @@ _bgx_complete() {
   local cur=${COMP_WORDS[COMP_CWORD]} cmd=${COMP_WORDS[1]} word name state rest candidate
   local i count=0 tail_value=0 has_tail=0 has_follow=0 has_force=0 has_dry_run=0
   local selected=' ' name_filter='' header=1 has_all=0 has_running=0
-  local has_clear=0 has_replace=0 has_cwd=0 cwd_value=0
+  local has_clear=0 has_replace=0 has_cwd=0 cwd_value=0 has_json=0 has_quiet=0 has_path=0
   local subcommands='start s restart stop rename list ls info log remove rm prune help version'
   local top_options='-h --help -V --version'
   local -a candidates
@@ -37,9 +37,12 @@ _bgx_complete() {
         --tail) has_tail=1; tail_value=1 ;;
         -f|--follow) has_follow=1 ;;
         --clear) [[ $cmd == log ]] || return 0; has_clear=1 ;;
+        -p|--path) [[ $cmd == log ]] || return 0; has_path=1 ;;
         --force) has_force=1 ;;
         --dry-run) has_dry_run=1 ;;
         --running) has_running=1 ;;
+        --json) [[ $cmd == list || $cmd == ls || $cmd == info ]] || return 0; has_json=1 ;;
+        -q|--quiet) [[ $cmd == list || $cmd == ls ]] || return 0; has_quiet=1 ;;
         -*) return 0 ;;
         *) count=$((count + 1)); selected="$selected$word " ;;
       esac
@@ -94,17 +97,19 @@ _bgx_complete() {
         fi
         ;;
       info)
-        if [[ $cur == -* ]]; then candidates=(-h --help)
+        if [[ $cur == -* ]]; then
+          candidates=(-h --help)
+          ((has_json)) || candidates+=(--json)
         elif ((count == 0)); then name_filter=all
         fi
         ;;
       log)
         if [[ $cur == -* ]]; then
           candidates=(-h --help)
-          if ((!has_clear)); then
+          if ((!has_clear && !has_path)); then
             ((has_tail)) || candidates+=(--tail)
             ((has_follow)) || candidates+=(-f --follow)
-            ((has_tail || has_follow)) || candidates+=(--clear)
+            ((has_tail || has_follow)) || candidates+=(--clear -p --path)
           fi
         elif ((count == 0)); then
           if ((has_clear)); then name_filter=usable
@@ -122,6 +127,7 @@ _bgx_complete() {
         if [[ $cur == -* ]]; then
           candidates=(-h --help)
           ((has_running)) || candidates+=(--running)
+          ((has_json || has_quiet)) || candidates+=(--json -q --quiet)
         fi
         ;;
       version|-V|--version)

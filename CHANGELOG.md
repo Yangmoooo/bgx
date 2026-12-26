@@ -11,6 +11,9 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   starting the new command.
 - `start -C` / `--cwd DIR` runs the command in `DIR` instead of the current
   directory.
+- `list --json`, `list -q` / `--quiet`, and `info --json` provide
+  machine-readable and name-only output for scripts and automation.
+- `log -p` / `--path NAME` prints the absolute path to a task's log file.
 
 ### Changed
 
