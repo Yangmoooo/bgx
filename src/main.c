@@ -248,9 +248,14 @@ static int unsafe_status(const char *name, Status state, Error *err) {
                 status_name(state), name);
 }
 
+static time_t realtime_now(void) {
+    struct timespec ts;
+    return clock_gettime(CLOCK_REALTIME, &ts) ? (time_t)-1 : ts.tv_sec;
+}
+
 static int launch_task(Store *s, const char *name, char **argv, int argc,
                        const char *cwd, Error *err) {
-    Record record = {.state = REC_FAILED, .started = time(NULL)};
+    Record record = {.state = REC_FAILED, .started = realtime_now()};
     record.name = strdup(name);
     record.cwd = strdup(cwd);
     record.argv = calloc((size_t)argc + 1, sizeof(*record.argv));
@@ -460,7 +465,7 @@ static void info_argv(const char *label, const char *const *argv, size_t argc) {
 }
 
 static void format_uptime(time_t started, char out[32]) {
-    time_t now = time(NULL);
+    time_t now = realtime_now();
     long long seconds = now > started ? (long long)(now - started) : 0;
     long long days = seconds / 86400;
     long long hours = (seconds % 86400) / 3600;
