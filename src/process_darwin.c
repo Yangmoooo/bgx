@@ -8,17 +8,21 @@
 #include <sys/proc.h>
 #include <sys/proc_info.h>
 #include <sys/sysctl.h>
-#include <sys/time.h>
 #include <unistd.h>
 
-const bool platform_process_sees_zombies = false;
-
 int platform_boot(char out[80], Error *err) {
-    struct timeval boot;
-    size_t length = sizeof(boot);
-    if (sysctlbyname("kern.boottime", &boot, &length, NULL, 0))
-        return syserr(err, "read boot time");
-    snprintf(out, 80, "%lld:%06d", (long long)boot.tv_sec, (int)boot.tv_usec);
+    char uuid[80];
+    size_t length = sizeof(uuid);
+    if (sysctlbyname("kern.bootsessionuuid", uuid, &length, NULL, 0))
+        return syserr(err, "read boot session UUID");
+    if (!length || length > sizeof(uuid))
+        return fail(err, "empty boot session UUID");
+    if (uuid[length - 1] == '\0') length--;
+    while (length && (uuid[length - 1] == '\n' || uuid[length - 1] == '\r')) length--;
+    if (!length || length >= sizeof(uuid))
+        return fail(err, "invalid boot session UUID");
+    memcpy(out, uuid, length);
+    out[length] = '\0';
     return 0;
 }
 
@@ -31,12 +35,12 @@ int platform_process(pid_t pid, ProcInfo *out, Error *err) {
         if (n == 0 && errno == ESRCH) return 1;
         return fail(err, "inspect PID %ld: %s", (long)pid, errno ? strerror(errno) : "incomplete process information");
     }
+    out->pid = (pid_t)info.pbi_pid;
     out->pgid = (pid_t)info.pbi_pgid;
     out->sid = getsid(pid);
     if (out->sid < 0) return errno == ESRCH ? 1 : syserr(err, "inspect process session");
     out->uid = info.pbi_uid;
     out->zombie = info.pbi_status == SZOMB;
-    out->execed = (info.pbi_flags & PROC_FLAG_EXEC) != 0;
     snprintf(out->birth, sizeof(out->birth), "%" PRIu64 ":%06" PRIu64,
              info.pbi_start_tvsec, info.pbi_start_tvusec);
     return 0;
@@ -49,7 +53,6 @@ int platform_group_member(pid_t pgid, ProcInfo *member, Error *err) {
         if (!pids) return fail(err, "out of memory");
         errno = 0;
         int bytes = proc_listpids(PROC_PGRP_ONLY, (uint32_t)pgid, pids, capacity);
-        if (bgx_test_fault("listpids_error")) { bytes = 0; errno = EPERM; }
         /* libproc returns zero both for an empty result and for syscall errors. */
         if (bytes < 0 || (!bytes && errno)) { free(pids); return syserr(err, "list process group"); }
         if (bytes >= capacity) { free(pids); capacity *= 2; continue; }

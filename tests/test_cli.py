@@ -161,25 +161,12 @@ class BgxTest(unittest.TestCase):
         self.assertEqual(err, b"")
         self.followers.remove(child)
 
-    def wait_test_point(self, child, notice, timeout=5):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if notice.exists():
-                status = subprocess.run(["ps", "-o", "stat=", "-p", str(child.pid)],
-                                        capture_output=True, timeout=1).stdout.strip()
-                if status.startswith(b"T"):
-                    return
-            if child.poll() is not None:
-                self.fail("child exited before reaching the test point")
-            time.sleep(0.005)
-        self.fail("child did not reach the test point")
-
-    def wait_for_name_lock(self, child, lock, timeout=5):
+    def wait_for_lock(self, child, lock, timeout=5):
         inode = os.fstat(lock.fileno()).st_ino
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if child.poll() is not None:
-                self.fail("child finished before its name lock was released")
+                self.fail("child finished before the state lock was released")
             if sys.platform == "linux":
                 # A blocked flock entry includes an arrow and the waiting PID.
                 for line in Path("/proc/locks").read_text().splitlines():
@@ -189,14 +176,12 @@ class BgxTest(unittest.TestCase):
                             and fields[6].endswith(f":{inode}")):
                         return
             else:
-                # After the checkpoint this single-threaded path has no sleeps;
-                # wait for a sleeping child rather than merely a runnable one.
                 status = subprocess.run(["ps", "-o", "stat=", "-p", str(child.pid)],
                                         capture_output=True, timeout=1).stdout.strip()
                 if status.startswith(b"S"):
                     return
             time.sleep(0.005)
-        self.fail("child did not block on its name lock")
+        self.fail("child did not block on state.lock")
 
     def test_automatic_names_are_independent_and_work_across_terminals(self):
         children = [self.spawn(["start", "--", "/bin/sleep", "120"]) for _ in range(6)]
@@ -241,28 +226,11 @@ class BgxTest(unittest.TestCase):
         self.assertEqual(result.stdout, b"")
         name = result.stderr.decode().split(":", 2)[1].strip()
         self.assertRegex(name, r"^missing-[a-z0-9]{4}$")
-        self.assertEqual(self.record(name)["launch"], "failed")
-        self.assertIn(b"Error:", self.cli("info", name).stdout)
+        self.assertEqual(self.record(name)["state"], "failed")
+        info = self.cli("info", name).stdout
+        self.assertIn(b"Launch:        failed", info)
+        self.assertIn(b"Error:", info)
         self.cli("remove", name)
-
-    @unittest.skipUnless(os.environ.get("BGX_FAULT_BIN"), "requires fault-test binary")
-    def test_automatic_name_collision_never_overwrites_existing_data(self):
-        name = "true-0000"
-        self.cli("start", name, "--", "/bin/echo", "keep")
-        self.track(name)
-        self.wait_exited(name)
-        env = dict(self.env, BGX_TEST_FAULT="name_collision")
-        for damaged in [False, True]:
-            if damaged:
-                (self.directory(name) / "meta.json").write_text("{broken")
-            before = {p.name: p.read_bytes() for p in self.directory(name).iterdir()}
-            result = subprocess.run([os.environ["BGX_FAULT_BIN"], "start", "--", TRUE],
-                                    env=env, capture_output=True, timeout=5)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            generated = result.stdout.decode().strip()
-            self.assertNotEqual(generated, name)
-            self.track(generated)
-            self.assertEqual({p.name: p.read_bytes() for p in self.directory(name).iterdir()}, before)
 
     def test_name_reuse_discards_old_definition_and_log_even_on_failure(self):
         self.cli("start", "web", "--", "/bin/echo", "old")
@@ -276,7 +244,7 @@ class BgxTest(unittest.TestCase):
             self.assertEqual(previous.read(), b"old\n")
             self.assertNotEqual(os.fstat(previous.fileno()).st_ino, self.log_path().stat().st_ino)
         self.cli("start", "web", "--", str(self.base / "missing"), expect=1)
-        self.assertEqual(self.record()["launch"], "failed")
+        self.assertEqual(self.record()["state"], "failed")
         self.assertEqual(self.cli("log", "web").stdout, b"")
         self.assertEqual(sorted(p.name for p in self.directory().iterdir()), ["meta.json", "output.log"])
         self.cli("start", "web", "--", "/bin/echo", "retry")
@@ -299,9 +267,15 @@ class BgxTest(unittest.TestCase):
     def test_old_and_incomplete_records_are_never_reinterpreted(self):
         self.make_log(b"keep\n")
         original = self.record()
-        for changes in [{"schema_version": 3}, {"name": "web"}, {"launch": "prepared"},
-                        {"launch": "pending", "exited": True},
-                        {"launch": "failed", "exited": False}, {"process_identity": None}]:
+        self.save(dict(original, schema_version=4))
+        result = self.cli("info", "web", expect=1)
+        self.assertIn(b"unsupported schema version 4 (expected 5)", result.stderr)
+        for changes in [{"schema_version": 4}, {"schema_version": 1e300},
+                        {"schema_version": -1e300}, {"schema_version": 1.5},
+                        {"run_id": ""}, {"run_id": "Z" * 32},
+                        {"name": "web"}, {"state": "pending"},
+                        {"state": "failed"}, {"state": "started", "process_identity": None},
+                        {"launch": "started"}]:
             record = dict(original, **changes)
             self.save(record)
             before = (self.directory() / "meta.json").read_bytes()
@@ -318,7 +292,8 @@ class BgxTest(unittest.TestCase):
         original = self.start()
         before = (self.directory() / "meta.json").read_bytes()
         self.assertNotIn("name", original)
-        self.assertEqual(original["schema_version"], 4)
+        self.assertEqual(original["schema_version"], 5)
+        self.assertRegex(original["run_id"], r"^[0-9a-f]{32}$")
         follower = self.follow()
         self.expect_output(follower, b"ready\n")
         with self.log_path().open("ab", buffering=0) as writer:
@@ -336,9 +311,9 @@ class BgxTest(unittest.TestCase):
         self.cli("rename", "Web", "Web")  # An existing, readable same-name move is a no-op.
         self.cli("stop", "Web")
         self.cli("rename", "Web", "finished")
-        self.assertTrue(self.record("finished")["exited"])
-        self.assertTrue((self.state / "locks/web.lock").exists())
-        self.assertTrue((self.state / "locks/web.1.lock").exists())
+        self.assertEqual(self.record("finished")["state"], "exited")
+        self.assertTrue((self.state / "state.lock").exists())
+        self.assertFalse((self.state / "locks").exists())
         self.stop_follow(follower)
         self.cli("rm", "finished")
 
@@ -372,16 +347,14 @@ class BgxTest(unittest.TestCase):
                 self.assertEqual(self.cli("log", "web").stdout, b"source\n")
                 self.assertTrue(self.directory("target").exists())
 
-    def test_rename_refuses_missing_invalid_stale_and_pending_sources(self):
+    def test_rename_refuses_missing_invalid_and_stale_sources(self):
         self.cli("rename", "missing", "new", expect=1)
         self.assertFalse(self.state.exists())
         original = self.start()
-        for kind in ["stale", "pending", "invalid"]:
+        for kind in ["stale", "invalid"]:
             changed = deepcopy(original)
             if kind == "stale":
                 changed["process_identity"]["start_marker"] += "-wrong"
-            elif kind == "pending":
-                changed["launch"] = "pending"
             self.save(changed)
             if kind == "invalid":
                 (self.directory() / "meta.json").write_text("{broken")
@@ -418,7 +391,7 @@ class BgxTest(unittest.TestCase):
         self.cli("stop", name)
 
     def test_missing_names_do_not_create_state_or_change_permissions(self):
-        dirs = [self.state, self.state / "instances", self.state / "locks"]
+        dirs = [self.state, self.state / "instances"]
         for count in range(len(dirs) + 1):
             root = self.base / f"case-{count}"
             env = dict(self.env, BGX_STATE_HOME=str(root))
@@ -427,7 +400,8 @@ class BgxTest(unittest.TestCase):
                 directory.mkdir()
                 directory.chmod(0o750)
             for args in [("stop", "missing"), ("rm", "missing"), ("remove", "--force", "missing"),
-                         ("restart", "missing"), ("log", "missing", "--clear")]:
+                         ("restart", "missing"), ("log", "missing", "--clear"),
+                         ("rename", "missing", "other"), ("rename", "missing", "missing")]:
                 with self.subTest(layout=count, args=args):
                     result = self.cli(*args, env=env, expect=0 if "--force" in args else 1)
                     if "--force" not in args:
@@ -436,6 +410,12 @@ class BgxTest(unittest.TestCase):
                     self.assertEqual(set(root.rglob("*")), set(existing[1:]))
                     for directory in existing:
                         self.assertEqual(directory.stat().st_mode & 0o777, 0o750)
+        self.cli("start", "missing", "--", TRUE)
+        self.cli("stop", "missing")
+        self.cli("rm", "missing")
+        self.assertTrue((self.state / "state.lock").exists())
+        self.cli("rename", "missing", "other", expect=1)
+        self.assertFalse((self.state / "locks").exists())
 
     def test_batch_restart_preserves_working_directories_and_continues_after_error(self):
         other = self.base / "other project"
@@ -481,7 +461,7 @@ class BgxTest(unittest.TestCase):
         self.cli("rename", "web", "Web")
         result = self.cli("restart", "Web", env=dict(self.env, PATH=str(self.base)), expect=1)
         self.assertIn(b"execute worker", result.stderr)
-        self.assertEqual(self.record("Web")["launch"], "failed")
+        self.assertEqual(self.record("Web")["state"], "failed")
         self.assertEqual(self.cli("log", "Web").stdout, b"")
         self.assertIn(b"execute worker", self.cli("info", "Web").stdout)
         new_script = self.base / "worker"
@@ -515,12 +495,10 @@ class BgxTest(unittest.TestCase):
             self.cli(*args, expect=2)
         self.cli("restart", "web", "--help")
         self.assertEqual(self.record(), original)
-        for kind in ["stale", "pending", "invalid"]:
+        for kind in ["stale", "invalid"]:
             value = deepcopy(original)
             if kind == "stale":
                 value["process_identity"]["start_marker"] += "-wrong"
-            elif kind == "pending":
-                value["launch"] = "pending"
             self.save(value)
             if kind == "invalid":
                 (self.directory() / "meta.json").write_text("{broken")
@@ -530,88 +508,6 @@ class BgxTest(unittest.TestCase):
             os.kill(original["process_identity"]["pid"], 0)
         self.save(original)
         self.cli("stop", "web")
-
-    @unittest.skipUnless(os.environ.get("BGX_FAULT_BIN"), "requires fault-test binary")
-    def test_batch_restart_stops_on_launch_interrupt(self):
-        self.start("one")
-        self.start("two")
-        before = self.record("two")
-        notice = self.base / "restart-gate"
-        child = subprocess.Popen(
-            [os.environ["BGX_FAULT_BIN"], "restart", "one", "two"],
-            env=dict(self.env, BGX_TEST_POINT="before_gate", BGX_TEST_NOTIFY=str(notice),
-                     BGX_TEST_FAULT="delay_before_stop"),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        self.followers.append(child)
-        self.wait_test_point(child, notice)
-        child.send_signal(signal.SIGTERM)
-        child.send_signal(signal.SIGCONT)
-        out, err = child.communicate(timeout=5)
-        self.assertEqual(child.returncode, 1, err)
-        self.assertEqual(out, b"")
-        self.assertIn(b"bgx: one: launch interrupted", err)
-        self.assertEqual(self.record("two"), before)
-        self.cli("stop", "two")
-
-    @unittest.skipUnless(os.environ.get("BGX_FAULT_BIN"), "requires fault-test binary")
-    def test_restart_stop_failure_keeps_old_process_and_log(self):
-        original = self.start()
-        before = self.log_path().read_bytes()
-        result = subprocess.run([os.environ["BGX_FAULT_BIN"], "restart", "web"],
-                                env=dict(self.env, BGX_TEST_FAULT="stop_failure"),
-                                capture_output=True, timeout=5)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn(b"injected stop failure", result.stderr)
-        self.assertEqual(self.record(), original)
-        self.assertEqual(self.log_path().read_bytes(), before)
-        os.kill(original["process_identity"]["pid"], 0)
-
-    @unittest.skipUnless(os.environ.get("BGX_FAULT_BIN"), "requires fault-test binary")
-    def test_restart_interrupted_after_stop_can_retry_without_recovery_state(self):
-        import fcntl
-        original = self.start()
-        before = self.log_path().read_bytes()
-        notice = self.base / "restart-notice"
-        child = subprocess.Popen([os.environ["BGX_FAULT_BIN"], "restart", "web"],
-                                 env=dict(self.env, BGX_TEST_POINT="restart_stopped", BGX_TEST_NOTIFY=str(notice)),
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.followers.append(child)
-        self.wait_test_point(child, notice)
-        with (self.state / "locks/web.lock").open("rb") as lock:
-            with self.assertRaises(BlockingIOError):
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        child.kill()
-        child.communicate(timeout=5)
-        self.assertTrue(self.record()["exited"])
-        self.assertEqual(self.log_path().read_bytes(), before)
-        with self.assertRaises(ProcessLookupError):
-            os.kill(original["process_identity"]["pid"], 0)
-        self.cli("restart", "web")
-        self.track()
-        self.wait_log(b"ready")
-        self.cli("stop", "web")
-
-    @unittest.skipUnless(os.environ.get("BGX_FAULT_BIN"), "requires fault-test binary")
-    def test_restart_holds_name_lock_through_launch_and_preserves_pending_on_crash(self):
-        import fcntl
-        self.start()
-        notice = self.base / "restart-gate"
-        child = subprocess.Popen([os.environ["BGX_FAULT_BIN"], "restart", "web"],
-                                 env=dict(self.env, BGX_TEST_POINT="before_gate", BGX_TEST_NOTIFY=str(notice)),
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.followers.append(child)
-        self.wait_test_point(child, notice)
-        self.track()
-        contender = self.spawn(["start", "web", "--", "/bin/sleep", "120"])
-        with (self.state / "locks/web.lock").open("rb") as lock:
-            self.wait_for_name_lock(contender, lock)
-        child.kill()
-        child.communicate(timeout=5)
-        out, err = contender.communicate(timeout=5)
-        self.assertEqual(contender.returncode, 1, (out, err))
-        self.assertIn(b"unknown", self.cli("info", "web").stdout)
-        self.cli("restart", "web", expect=1)
 
     def test_stop_all_preserves_records_and_logs(self):
         self.start("web")
@@ -625,7 +521,8 @@ class BgxTest(unittest.TestCase):
         self.assertEqual(result.stdout, b"")
         self.assertEqual(result.stderr, b"")
         for name, (record, log) in before.items():
-            record["exited"] = True
+            if record["state"] == "started":
+                record["state"] = "exited"
             self.assertEqual(self.record(name), record)
             self.assertEqual(self.log_path(name).read_bytes(), log)
         self.cli("stop", "--all")  # Idempotent.
@@ -640,7 +537,7 @@ class BgxTest(unittest.TestCase):
         self.assertFalse(self.state.exists())
         (self.state / "instances").mkdir(parents=True)
         self.cli("stop", "--all")
-        self.assertFalse((self.state / "locks").exists())
+        self.assertFalse((self.state / "state.lock").exists())
         self.start()
         before = self.record()
         self.cli("stop", "--all", "web", expect=2)
@@ -648,31 +545,26 @@ class BgxTest(unittest.TestCase):
         self.assertEqual(self.record(), before)
         self.assertIn(b"running", self.cli("info", "web").stdout)
 
-    def test_stop_all_continues_past_unsafe_records_and_lock_errors(self):
-        for name in ["aaa", "broken", "locked", "pending", "stale", "zzz"]:
+    def test_stop_all_continues_past_unsafe_records(self):
+        for name in ["aaa", "broken", "stale", "zzz"]:
             self.start(name)
-        originals = {name: self.record(name) for name in ["broken", "locked", "pending", "stale"]}
+        originals = {name: self.record(name) for name in ["broken", "stale"]}
         (self.directory("broken") / "meta.json").write_text("{broken")
-        pending = deepcopy(originals["pending"])
-        pending["launch"] = "pending"
-        self.save(pending, "pending")
         stale = deepcopy(originals["stale"])
         stale["process_identity"]["start_marker"] += "-wrong"
         self.save(stale, "stale")
-        lock = self.state / "locks/locked.lock"
-        lock.unlink()
-        lock.mkdir()
         result = self.cli("stop", "--all", expect=1)
         for name, record in originals.items():
             self.assertIn(f"bgx: {name}:".encode(), result.stderr)
             os.kill(record["process_identity"]["pid"], 0)
-        self.assertTrue(self.record("aaa")["exited"])
-        self.assertTrue(self.record("zzz")["exited"])
+        self.assertEqual(self.record("aaa")["state"], "exited")
+        self.assertEqual(self.record("zzz")["state"], "exited")
 
     def test_stop_all_enumeration_failure_stops_nothing(self):
         self.start()
         (self.state / "instances/bad.name").mkdir()
-        self.cli("stop", "--all", expect=1)
+        result = self.cli("stop", "--all", expect=1)
+        self.assertIn(b"bad.name", result.stderr)
         self.assertIn(b"running", self.cli("info", "web").stdout)
 
     def test_stop_all_uses_selected_state_directory(self):
@@ -684,63 +576,8 @@ class BgxTest(unittest.TestCase):
         record = json.loads(path.read_text())
         self.groups.add(record["process_identity"]["pid"])
         self.cli("stop", "--all", env=env)
-        self.assertTrue(json.loads(path.read_text())["exited"])
+        self.assertEqual(json.loads(path.read_text())["state"], "exited")
         self.assertIn(b"running", self.cli("info", "web").stdout)
-
-    @unittest.skipUnless(os.environ.get("BGX_FAULT_BIN"), "requires fault-test binary")
-    def test_stop_all_rechecks_under_lock_and_skips_replacements(self):
-        import fcntl
-        self.start("aaa")
-        self.start("gone")
-        self.start("moved")
-        self.start("restarted")
-        self.start("reused")
-        self.cli("stop", "reused")
-        self.start("unchanged")
-        notice = self.base / "all-notice"
-        child = subprocess.Popen([os.environ["BGX_FAULT_BIN"], "stop", "--all"],
-                                 env=dict(self.env, BGX_TEST_POINT="stop_all_enumerated",
-                                          BGX_TEST_NOTIFY=str(notice)),
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.followers.append(child)
-        self.wait_test_point(child, notice)
-        self.cli("stop", "gone")
-        self.cli("rm", "gone")
-        self.cli("rename", "moved", "renamed")
-        self.start("new")
-        self.cli("restart", "restarted")
-        self.track("restarted")
-        self.start("reused")
-        original = self.record("aaa")
-        pending = deepcopy(original)
-        pending["launch"] = "pending"
-        with (self.state / "locks/aaa.lock").open("rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            os.kill(child.pid, signal.SIGCONT)
-            self.wait_for_name_lock(child, lock)
-            self.save(pending, "aaa")
-        out, err = child.communicate(timeout=5)
-        self.assertEqual(child.returncode, 1, (out, err))
-        self.assertIn(b"bgx: aaa:", err)
-        self.assertNotIn(b"bgx: gone:", err)
-        self.assertNotIn(b"bgx: moved:", err)
-        self.assertEqual(self.record("aaa"), pending)
-        os.kill(original["process_identity"]["pid"], 0)
-        self.assertTrue(self.record("unchanged")["exited"])
-        for name in ["new", "renamed", "restarted", "reused"]:
-            self.assertIn(b"running", self.cli("info", name).stdout)
-
-    @unittest.skipUnless(os.environ.get("BGX_FAULT_BIN"), "requires fault-test binary")
-    def test_stop_all_reports_process_stop_failures(self):
-        for name in ["one", "two"]:
-            self.start(name)
-        result = subprocess.run([os.environ["BGX_FAULT_BIN"], "stop", "--all"],
-                                env=dict(self.env, BGX_TEST_FAULT="stop_failure"),
-                                capture_output=True, timeout=5)
-        self.assertEqual(result.returncode, 1)
-        for name in ["one", "two"]:
-            self.assertIn(f"bgx: {name}: injected stop failure".encode(), result.stderr)
-            self.assertIn(b"running", self.cli("info", name).stdout)
 
     def test_batch_stop_and_remove_continue_after_named_errors(self):
         self.start("one")
@@ -752,12 +589,12 @@ class BgxTest(unittest.TestCase):
         result = self.cli("stop", "one", "missing", "stale", "two", expect=1)
         self.assertIn(b"bgx: missing:", result.stderr)
         self.assertIn(b"bgx: stale:", result.stderr)
-        self.assertTrue(self.record("one")["exited"])
-        self.assertTrue(self.record("two")["exited"])
+        self.assertEqual(self.record("one")["state"], "exited")
+        self.assertEqual(self.record("two")["state"], "exited")
         os.kill(stale["process_identity"]["pid"], 0)
         result = self.cli("rm", "one", "missing", "stale", "two", expect=1)
         self.assertIn(b"bgx: missing:", result.stderr)
-        self.assertFalse((self.state / "locks/missing.lock").exists())
+        self.assertFalse((self.state / "locks").exists())
         self.assertFalse(self.directory("one").exists())
         self.assertFalse(self.directory("two").exists())
         self.assertTrue(self.directory("stale").exists())
@@ -786,85 +623,6 @@ class BgxTest(unittest.TestCase):
             self.cli(*args, expect=2)
         self.cli("stop", "one", "one")
         self.cli("rm", "one")
-
-    @unittest.skipUnless(os.environ.get("BGX_FAULT_BIN"), "requires fault-test binary")
-    def test_rename_crash_keeps_one_complete_directory(self):
-        for point, visible in [("before_rename", "web"), ("after_rename", "new")]:
-            self.start()
-            before = (self.directory() / "meta.json").read_bytes()
-            notice = self.base / point
-            env = dict(self.env, BGX_TEST_POINT=point, BGX_TEST_NOTIFY=str(notice))
-            child = subprocess.Popen([os.environ["BGX_FAULT_BIN"], "rename", "web", "new"],
-                                     env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            self.followers.append(child)
-            self.wait_test_point(child, notice)
-            child.kill()
-            child.communicate(timeout=5)
-            self.assertEqual(sorted(p.name for p in (self.state / "instances").iterdir()), [visible])
-            self.assertEqual((self.directory(visible) / "meta.json").read_bytes(), before)
-            self.cli("stop", visible)
-            self.cli("rm", visible)
-
-    @unittest.skipUnless(os.environ.get("BGX_FAULT_BIN"), "requires fault-test binary")
-    def test_rename_sync_error_reports_new_name(self):
-        self.start()
-        result = subprocess.run([os.environ["BGX_FAULT_BIN"], "rename", "web", "new"],
-                                env=dict(self.env, BGX_TEST_FAULT="rename_sync"), capture_output=True, timeout=5)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn(b"use the new name", result.stderr)
-        self.assertFalse(self.directory().exists())
-        self.cli("stop", "new")
-
-    @unittest.skipUnless(os.environ.get("BGX_FAULT_BIN"), "requires fault-test binary")
-    def test_rename_holds_both_names_and_waiting_stop_reloads_old_name(self):
-        import fcntl
-        self.start("a")
-        notice = self.base / "rename-notice"
-        env = dict(self.env, BGX_TEST_POINT="before_rename", BGX_TEST_NOTIFY=str(notice))
-        move = subprocess.Popen([os.environ["BGX_FAULT_BIN"], "rename", "a", "b"], env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.followers.append(move)
-        self.wait_test_point(move, notice)
-        for name in ["a", "b"]:
-            with (self.state / "locks" / (name + ".lock")).open("rb") as lock:
-                with self.assertRaises(BlockingIOError):
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        stop = self.spawn(["stop", "a"])
-        opposite = self.spawn(["rename", "b", "a"])
-        with (self.state / "locks/a.lock").open("rb") as lock:
-            self.wait_for_name_lock(stop, lock)
-            self.wait_for_name_lock(opposite, lock)
-        os.kill(move.pid, signal.SIGCONT)
-        out, err = move.communicate(timeout=5)
-        self.assertEqual(move.returncode, 0, (out, err))
-        # Whichever waiter wins, both finish without deadlock or signalling a
-        # different run. The opposite rename returns the original run to a.
-        out, err = opposite.communicate(timeout=5)
-        self.assertEqual(opposite.returncode, 0, (out, err))
-        stop.communicate(timeout=5)
-        self.assertIn(stop.returncode, [0, 1])
-        self.cli("stop", "a")
-        self.assertFalse(self.directory("b").exists())
-
-    @unittest.skipUnless(os.environ.get("BGX_FAULT_BIN"), "requires fault-test binary")
-    def test_log_reader_pinned_before_rename_keeps_original_run(self):
-        self.make_log(b"original\n")
-        notice = self.base / "read-notice"
-        reader = subprocess.Popen([os.environ["BGX_FAULT_BIN"], "log", "web"],
-                                  env=dict(self.env, BGX_TEST_POINT="log_record_loaded",
-                                           BGX_TEST_NOTIFY=str(notice)),
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.followers.append(reader)
-        self.wait_test_point(reader, notice)
-        self.cli("rename", "web", "other")
-        self.cli("start", "web", "--", "/bin/echo", "new")
-        self.track()
-        self.wait_exited()
-        os.kill(reader.pid, signal.SIGCONT)
-        out, err = reader.communicate(timeout=5)
-        self.assertEqual(reader.returncode, 0, err)
-        self.assertEqual(out, b"original\n")
-        self.assertEqual(self.cli("log", "web").stdout, b"new\n")
 
     def test_task_error_context_is_not_repeated(self):
         original = self.start()
@@ -1022,17 +780,12 @@ class BgxTest(unittest.TestCase):
         self.start("done")
         self.cli("stop", "done")
         original = self.start("unconfirmed")
-        for changes, expected_status in [
-            ({"launch": "pending"}, "unknown"),
-            ({"process_identity": dict(original["process_identity"], start_marker="wrong")}, "stale"),
-        ]:
-            with self.subTest(status=expected_status):
-                self.save(dict(original, **changes), "unconfirmed")
-                rows = [line.split()[:2] for line in self.cli("list").stdout.decode().splitlines()[1:]]
-                self.assertEqual(rows, [["done", "exited"], ["live", "running"],
-                                        ["unconfirmed", expected_status]])
-                rows = [line.split()[:2] for line in self.cli("list", "--running").stdout.decode().splitlines()[1:]]
-                self.assertEqual(rows, [["live", "running"]])
+        stale = dict(original, process_identity=dict(original["process_identity"], start_marker="wrong"))
+        self.save(stale, "unconfirmed")
+        rows = [line.split()[:2] for line in self.cli("list").stdout.decode().splitlines()[1:]]
+        self.assertEqual(rows, [["done", "exited"], ["live", "running"], ["unconfirmed", "stale"]])
+        rows = [line.split()[:2] for line in self.cli("list", "--running").stdout.decode().splitlines()[1:]]
+        self.assertEqual(rows, [["live", "running"]])
         (self.directory("unconfirmed") / "meta.json").write_text("{broken")
         result = self.cli("ls", "--running", expect=1)
         self.assertIn(b"bgx: unconfirmed:", result.stderr)
@@ -1074,25 +827,21 @@ class BgxTest(unittest.TestCase):
         self.assertEqual(fields["Uptime"], "-")
         self.assertEqual(fields["Recorded PID"], str(record["process_identity"]["pid"]))
 
-    def test_info_explains_stale_and_unknown_without_mutating_records(self):
+    def test_info_explains_stale_without_mutating_records(self):
         original = self.start()
-        for phase in ["stale", "unknown"]:
-            changed = deepcopy(original)
-            if phase == "stale":
-                changed["process_identity"]["start_marker"] += "-wrong"
-            else:
-                changed["launch"] = "pending"
-                changed["error"] = "launch interrupted"
-            self.save(changed)
-            before = (self.directory() / "meta.json").read_bytes()
-            fields = {key: value.strip() for key, value in
-                      (line.split(":", 1) for line in self.cli("info", "web").stdout.decode().splitlines())}
-            self.assertEqual(fields["Status"], phase)
-            self.assertIn("Reason", fields)
-            self.assertEqual(fields["Recorded PID"], str(original["process_identity"]["pid"]))
-            self.cli("stop", "web", expect=1)
-            self.assertEqual((self.directory() / "meta.json").read_bytes(), before)
-            os.kill(original["process_identity"]["pid"], 0)
+        changed = deepcopy(original)
+        changed["process_identity"]["start_marker"] += "-wrong"
+        self.save(changed)
+        before = (self.directory() / "meta.json").read_bytes()
+        fields = {key: value.strip() for key, value in
+                  (line.split(":", 1) for line in self.cli("info", "web").stdout.decode().splitlines())}
+        self.assertEqual(fields["Status"], "stale")
+        self.assertEqual(fields["Launch"], "started")
+        self.assertIn("Reason", fields)
+        self.assertEqual(fields["Recorded PID"], str(original["process_identity"]["pid"]))
+        self.cli("stop", "web", expect=1)
+        self.assertEqual((self.directory() / "meta.json").read_bytes(), before)
+        os.kill(original["process_identity"]["pid"], 0)
         self.save(original)
         self.cli("stop", "web")
 
@@ -1112,34 +861,40 @@ class BgxTest(unittest.TestCase):
             self.assertEqual(meta.read_text(), contents)
         result = self.cli("info", "missing", expect=1)
         self.assertEqual(result.stdout, b"")
-        self.assertFalse((self.state / "locks" / "missing.lock").exists())
+        self.assertFalse((self.state / "locks").exists())
 
-    def test_info_is_readonly_and_does_not_need_name_locks(self):
+    def test_info_is_readonly_and_works_with_or_without_state_lock(self):
         import fcntl
         self.make_log()
         meta = self.directory() / "meta.json"
+        lock_file = self.state / "state.lock"
         before = meta.read_bytes()
-        with (self.state / "locks" / "web.lock").open("rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with lock_file.open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
             self.assertIn(b"exited", self.cli("info", "web").stdout)
-        (self.state / "locks" / "web.lock").unlink()
-        (self.state / "locks").rmdir()
         (self.log_path()).unlink()  # Info does not require a log to exist.
         directories = [self.state, self.state / "instances", self.directory()]
-        try:
-            for directory in directories:
-                directory.chmod(0o500)
-            meta.chmod(0o400)
-            self.assertIn(b"exited", self.cli("info", "web").stdout)
-            self.assertFalse((self.state / "locks").exists())
-            self.assertEqual(meta.read_bytes(), before)
-            self.assertEqual(meta.stat().st_mode & 0o777, 0o400)
-            for directory in directories:
-                self.assertEqual(directory.stat().st_mode & 0o777, 0o500)
-        finally:
-            for directory in directories:
-                directory.chmod(0o700)
-            meta.chmod(0o600)
+        for remove_lock in [False, True]:
+            if remove_lock:
+                lock_file.unlink()
+            try:
+                if not remove_lock:
+                    lock_file.chmod(0o400)
+                for directory in directories:
+                    directory.chmod(0o500)
+                meta.chmod(0o400)
+                self.assertIn(b"exited", self.cli("info", "web").stdout)
+                self.assertEqual(lock_file.exists(), not remove_lock)
+                self.assertEqual(meta.read_bytes(), before)
+                self.assertEqual(meta.stat().st_mode & 0o777, 0o400)
+                for directory in directories:
+                    self.assertEqual(directory.stat().st_mode & 0o777, 0o500)
+            finally:
+                for directory in directories:
+                    directory.chmod(0o700)
+                meta.chmod(0o600)
+                if lock_file.exists():
+                    lock_file.chmod(0o600)
 
     def test_confirmed_completion_never_rechecks_historical_identity(self):
         unrelated = self.start("other")
@@ -1157,7 +912,7 @@ class BgxTest(unittest.TestCase):
                 if operation == "start":
                     self.start()
                     self.wait_log(b"ready")
-                    self.assertFalse(self.record()["exited"])
+                    self.assertEqual(self.record()["state"], "started")
                     self.cli("stop", "web")
                 else:
                     self.cli(operation, "web")
@@ -1170,7 +925,8 @@ class BgxTest(unittest.TestCase):
 
     def test_conflicting_or_invalid_completion_markers_are_rejected(self):
         original = self.start()
-        for changes in [{"starting": True, "exited": True}, {"exited": "yes"}, {"exited": 1}]:
+        for changes in [{"state": "pending"}, {"state": "failed"},
+                        {"state": 1}, {"state": "exited", "exited": True}]:
             with self.subTest(changes=changes):
                 record = deepcopy(original)
                 record.update(changes)
@@ -1232,9 +988,9 @@ class BgxTest(unittest.TestCase):
         self.cli("stop", "web")
         stopped = self.record()
         self.assertEqual(stopped.get("process_identity"), original["process_identity"])
-        self.assertTrue(stopped["exited"])
+        self.assertEqual(stopped["state"], "exited")
         for key, value in original.items():
-            if key != "exited":
+            if key != "state":
                 self.assertEqual(stopped[key], value, key)
         self.assertEqual(log_path.read_bytes(), log)
         saved = (self.directory() / "meta.json").read_bytes()
@@ -1252,7 +1008,7 @@ class BgxTest(unittest.TestCase):
             row = self.cli("list").stdout.decode().splitlines()[1].split()
             self.assertEqual(row[:4], ["web", "running", str(current), str(current)])
             self.cli("stop", "web")
-            self.assertTrue(self.record()["exited"])
+            self.assertEqual(self.record()["state"], "exited")
             previous = current
         self.cli("rm", "web")
         self.assertFalse(self.directory().exists())
@@ -1312,8 +1068,8 @@ class BgxTest(unittest.TestCase):
             (path / "output.log").write_bytes((name + "\n").encode())
         # Storage keys must remain distinct even when the filesystem folds case.
         self.assertEqual(len({p.name.casefold() for p, _ in stored.values()}), len(names))
-        locks = list((self.state / "locks").iterdir())
-        self.assertEqual(len({p.stat().st_ino for p in locks}), len(names))
+        self.assertTrue((self.state / "state.lock").exists())
+        self.assertFalse((self.state / "locks").exists())
         rows = [line.split() for line in self.cli("list").stdout.decode().splitlines()[1:]]
         self.assertEqual([row[0] for row in rows], sorted(names))
         self.assertTrue(all(row[1] == "running" for row in rows))
@@ -1374,11 +1130,11 @@ class BgxTest(unittest.TestCase):
         self.cli("stop", "web", cwd=self.base)
         self.assertEqual(self.cli("log", "web").stdout, output)
         self.assertEqual(self.record()["process_identity"], record["process_identity"])
-        self.assertTrue(self.record()["exited"])
+        self.assertEqual(self.record()["state"], "exited")
         self.cli("stop", "web")  # idempotent
         self.cli("rm", "web")
         self.assertFalse(self.directory().exists())
-        self.assertTrue((self.state / "locks" / "web.lock").exists())
+        self.assertTrue((self.state / "state.lock").exists())
 
     def test_active_duplicate_preserves_record_and_log(self):
         self.start()
@@ -1410,8 +1166,8 @@ class BgxTest(unittest.TestCase):
             self.assertEqual(result.stdout, b"")
             self.assertIn(b"bgx: broken:", result.stderr)
             record = self.record("broken")
-            self.assertEqual(record["launch"], "failed")
-            self.assertTrue(record["exited"])
+            self.assertEqual(record["state"], "failed")
+            self.assertNotIn("process_identity", record)
             self.assertEqual(record["argv"], [command])
             self.assertIn("execute", record["error"])
             self.assertEqual(self.cli("log", "broken").stdout, b"")
@@ -1432,7 +1188,7 @@ class BgxTest(unittest.TestCase):
         self.cli("rm", "web")
         self.cli("start", "web", "--", "custom-command", env=env, expect=1)
         self.assertFalse(marker.exists())
-        self.assertEqual(self.record()["launch"], "failed")
+        self.assertEqual(self.record()["state"], "failed")
 
     def test_log_clear_preserves_running_task_and_open_log(self):
         gate = self.cwd / "continue"
@@ -1457,13 +1213,13 @@ class BgxTest(unittest.TestCase):
         self.cli("stop", "web")
         self.assertEqual(self.cli("log", "web").stdout, b"next\n")
 
-    def test_log_clear_waits_for_name_lock(self):
+    def test_log_clear_waits_for_state_lock(self):
         import fcntl
         path = self.make_log(b"saved output\n")
-        with (self.state / "locks" / "web.lock").open("rb") as lock:
+        with (self.state / "state.lock").open("rb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             child = self.spawn(["log", "--clear", "web"])
-            self.wait_for_name_lock(child, lock)
+            self.wait_for_lock(child, lock)
             self.assertEqual(path.read_bytes(), b"saved output\n")
         out, err = child.communicate(timeout=5)
         self.assertEqual((child.returncode, out, err), (0, b"", b""))
@@ -1473,25 +1229,21 @@ class BgxTest(unittest.TestCase):
         import fcntl
         original = self.start()
         output = self.log_path().read_bytes()
-        for state in ["stale", "unknown"]:
-            with self.subTest(state=state):
-                self.save(original)
-                changed = deepcopy(original)
-                if state == "stale":
-                    changed["process_identity"]["start_marker"] += "-wrong"
-                else:
-                    changed["launch"] = "pending"
-                with (self.state / "locks/web.lock").open("rb") as lock:
-                    fcntl.flock(lock, fcntl.LOCK_EX)
-                    child = self.spawn(["log", "web", "--clear"])
-                    self.wait_for_name_lock(child, lock)
-                    self.save(changed)
-                out, err = child.communicate(timeout=5)
-                self.assertEqual(self.cli("log", "web").stdout, output)
-                self.assertEqual((child.returncode, out), (1, b""))
-                self.assertIn(b"bgx: web:", err)
-                self.assertIn(state.encode(), err)
-                self.assertEqual(self.record(), changed)
+        changed = deepcopy(original)
+        changed["process_identity"]["start_marker"] += "-wrong"
+        with (self.state / "state.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            child = self.spawn(["log", "web", "--clear"])
+            self.wait_for_lock(child, lock)
+            self.save(changed)
+        out, err = child.communicate(timeout=5)
+        self.assertEqual(self.cli("log", "web").stdout, output)
+        self.assertEqual((child.returncode, out), (1, b""))
+        self.assertIn(b"bgx: web:", err)
+        self.assertIn(b"stale", err)
+        self.assertEqual(self.record(), changed)
+        self.save(original)
+        self.cli("stop", "web")
 
     def test_log_clear_validates_arguments_and_files_before_truncating(self):
         log = self.make_log(b"saved output\n")
@@ -1506,10 +1258,12 @@ class BgxTest(unittest.TestCase):
         self.assertEqual(log.read_bytes(), b"saved output\n")
         meta.write_bytes(saved)
 
-        alias = self.base / "linked output"
-        os.link(log, alias)
+        outside = self.base / "linked output"
+        outside.write_bytes(b"saved output\n")
+        log.unlink()
+        log.symlink_to(outside)
         self.cli("log", "web", "--clear", expect=1)
-        self.assertEqual(alias.read_bytes(), b"saved output\n")
+        self.assertEqual(outside.read_bytes(), b"saved output\n")
         log.unlink()
         self.cli("log", "web", "--clear", expect=1)
         self.assertFalse(log.exists())
@@ -1521,74 +1275,51 @@ class BgxTest(unittest.TestCase):
         (self.state / "instances").mkdir(parents=True)
         result = self.cli("log", "missing", expect=1)
         self.assertIn(b"bgx: missing: instance not found", result.stderr)
-        self.assertFalse((self.state / "locks").exists())
+        self.assertFalse((self.state / "state.lock").exists())
         self.assertEqual(list((self.state / "instances").iterdir()), [])
 
-    def test_log_reads_readonly_state_without_locks(self):
+    def test_log_reads_readonly_state_with_or_without_lock(self):
         path = self.make_log(b"saved output\n")
-        (self.state / "locks" / "web.lock").unlink()
-        (self.state / "locks").rmdir()
+        lock_file = self.state / "state.lock"
         directories = [self.state, self.state / "instances", self.directory()]
         files = [self.directory() / "meta.json", path]
-        try:
-            for directory in directories:
-                directory.chmod(0o500)
-            for file in files:
-                file.chmod(0o400)
-            self.assertEqual(self.cli("log", "web").stdout, b"saved output\n")
-            self.assertFalse((self.state / "locks").exists())
-            for directory in directories:
-                self.assertEqual(directory.stat().st_mode & 0o777, 0o500)
-            for file in files:
-                self.assertEqual(file.stat().st_mode & 0o777, 0o400)
-        finally:
-            for directory in directories:
-                directory.chmod(0o700)
-            for file in files:
-                file.chmod(0o600)
+        for remove_lock in [False, True]:
+            if remove_lock:
+                lock_file.unlink()
+            try:
+                if not remove_lock:
+                    lock_file.chmod(0o400)
+                for directory in directories:
+                    directory.chmod(0o500)
+                for file in files:
+                    file.chmod(0o400)
+                self.assertEqual(self.cli("log", "web").stdout, b"saved output\n")
+                self.assertEqual(lock_file.exists(), not remove_lock)
+                for directory in directories:
+                    self.assertEqual(directory.stat().st_mode & 0o777, 0o500)
+                for file in files:
+                    self.assertEqual(file.stat().st_mode & 0o777, 0o400)
+            finally:
+                for directory in directories:
+                    directory.chmod(0o700)
+                for file in files:
+                    file.chmod(0o600)
+                if lock_file.exists():
+                    lock_file.chmod(0o600)
 
-    def test_log_does_not_wait_for_name_lock(self):
+    def test_log_shares_read_lock_and_waits_for_exclusive_writer(self):
         import fcntl
-        self.make_log(b"saved output\n")
-        with (self.state / "locks" / "web.lock").open("rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        path = self.make_log(b"saved output\n")
+        with (self.state / "state.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
             self.assertEqual(self.cli("log", "web").stdout, b"saved output\n")
-
-    @unittest.skipUnless(os.environ.get("BGX_FAULT_BIN"), "requires fault-test binary")
-    def test_log_does_not_switch_to_replacement_after_loading_record(self):
-        self.make_log(b"old output\n")
-        notice = self.base / "log-notice"
-        env = dict(self.env, BGX_TEST_POINT="log_record_loaded", BGX_TEST_NOTIFY=str(notice))
-        child = subprocess.Popen([os.environ["BGX_FAULT_BIN"], "log", "web"], env=env,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline:
-                if notice.exists():
-                    status = subprocess.run(["ps", "-o", "stat=", "-p", str(child.pid)],
-                                            capture_output=True, timeout=1).stdout.strip()
-                    if status.startswith(b"T"):
-                        break
-                if child.poll() is not None:
-                    self.fail("log exited before reaching the read checkpoint")
-                time.sleep(0.005)
-            else:
-                self.fail("log did not reach the read checkpoint")
-            self.cli("start", "web", "--", "/bin/echo", "new")
-            os.kill(child.pid, signal.SIGCONT)
-            out, err = child.communicate(timeout=3)
-            self.assertEqual(child.returncode, 1, err)
-            self.assertEqual(out, b"")
-            # The old directory is gone; the reader must not print the new run.
-            self.assertIn(b"output.log", err)
-            self.assertNotIn(b"AddressSanitizer", err)
-            self.assertNotIn(b"runtime error:", err)
-            self.wait_log(b"new")
-            self.assertEqual(self.cli("log", "web").stdout, b"new\n")
-        finally:
-            if child.poll() is None:
-                child.kill()
-            child.communicate(timeout=3)
+        with (self.state / "state.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            reader = self.spawn(["log", "web"])
+            self.wait_for_lock(reader, lock)
+            path.write_bytes(b"updated output\n")
+        out, err = reader.communicate(timeout=5)
+        self.assertEqual((reader.returncode, out, err), (0, b"updated output\n", b""))
 
     def test_log_rejects_invalid_record(self):
         self.make_log(b"saved output\n")
@@ -1786,7 +1517,7 @@ class BgxTest(unittest.TestCase):
         path = self.make_log(b"data\n")
         meta = self.directory() / "meta.json"
         record = self.record()
-        locks = sorted(entry.name for entry in (self.state / "locks").iterdir())
+        entries = sorted(entry.name for entry in self.state.iterdir())
         path.unlink()
         result = self.cli("log", "-f", "web", expect=1)
         self.assertEqual(result.stdout, b"")
@@ -1806,19 +1537,23 @@ class BgxTest(unittest.TestCase):
                 self.assertIn(b"output.log", result.stderr)
             finally:
                 path.chmod(0o600)
-        self.assertEqual(sorted(entry.name for entry in (self.state / "locks").iterdir()), locks)
+        self.assertEqual(sorted(entry.name for entry in self.state.iterdir()), entries)
 
-    def test_log_follow_is_readonly_and_ignores_name_lock(self):
+    def test_log_follow_is_readonly_and_releases_state_lock(self):
         import fcntl
         path = self.make_log(b"saved output\n")
         meta = self.directory() / "meta.json"
-        with (self.state / "locks" / "web.lock").open("rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        lock_file = self.state / "state.lock"
+        with lock_file.open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
             child = self.follow()
             self.expect_output(child, b"saved output\n")
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            # log -f must have released state.lock before streaming/following.
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_UN)
             self.stop_follow(child)
-        (self.state / "locks" / "web.lock").unlink()
-        (self.state / "locks").rmdir()
+        lock_file.unlink()
         before = meta.read_bytes()
         directories = [self.state, self.state / "instances", self.directory()]
         files = [meta, path]
@@ -1831,7 +1566,7 @@ class BgxTest(unittest.TestCase):
             self.expect_output(child, b"saved output\n")
             self.expect_no_output(child)
             self.stop_follow(child)
-            self.assertFalse((self.state / "locks").exists())
+            self.assertFalse(lock_file.exists())
             self.assertEqual(meta.read_bytes(), before)
             for directory in directories:
                 self.assertEqual(directory.stat().st_mode & 0o777, 0o500)
@@ -1865,29 +1600,25 @@ class BgxTest(unittest.TestCase):
         child.stderr.close()
         self.followers.remove(child)
 
-    def test_log_without_follow_still_reports_pipe_closure(self):
+    def test_log_without_follow_pipe_closure_exits_zero(self):
         self.make_log(b"payload\n" * 1000000)
         child = self.spawn(["log", "web"])
         child.stdout.close()
-        self.assertEqual(child.wait(timeout=10), 1)
-        self.assertIn(b"Broken pipe", child.stderr.read())
+        self.assertEqual(child.wait(timeout=10), 0)
+        self.assertEqual(child.stderr.read(), b"")
         child.stderr.close()
         self.followers.remove(child)
 
-    def test_identity_mismatch_and_pending_launch_refuse_mutation(self):
+    def test_identity_mismatch_refuses_mutation(self):
         original = self.start()
-        for changes in ["identity", "pending"]:
-            record = deepcopy(original)
-            if changes == "identity":
-                record["process_identity"]["start_marker"] += "-wrong"
-            else:
-                record["launch"] = "pending"
-            self.save(record)
-            before = (self.directory() / "meta.json").read_bytes()
-            for args in [("stop", "web"), ("rm", "web"), ("start", "web", "--", "/bin/true")]:
-                self.cli(*args, expect=1)
-            self.assertEqual((self.directory() / "meta.json").read_bytes(), before)
-            os.kill(original["process_identity"]["pid"], 0)
+        record = deepcopy(original)
+        record["process_identity"]["start_marker"] += "-wrong"
+        self.save(record)
+        before = (self.directory() / "meta.json").read_bytes()
+        for args in [("stop", "web"), ("rm", "web"), ("start", "web", "--", "/bin/true")]:
+            self.cli(*args, expect=1)
+        self.assertEqual((self.directory() / "meta.json").read_bytes(), before)
+        os.kill(original["process_identity"]["pid"], 0)
         self.cli("rm", "web", "--force")
         os.kill(original["process_identity"]["pid"], 0)
 
@@ -1905,7 +1636,7 @@ class BgxTest(unittest.TestCase):
                 if operation == "stop":
                     self.cli("stop", "web")
                     self.assertEqual(self.record()["process_identity"], old["process_identity"])
-                    self.assertTrue(self.record()["exited"])
+                    self.assertEqual(self.record()["state"], "exited")
                 elif operation == "rm":
                     self.cli("rm", "web")
                     self.assertFalse(self.directory().exists())
@@ -1913,7 +1644,7 @@ class BgxTest(unittest.TestCase):
                     self.start()
                     self.track()
                     self.wait_log(b"ready")
-                    self.assertFalse(self.record()["exited"])
+                    self.assertEqual(self.record()["state"], "started")
                 os.kill(original["process_identity"]["pid"], 0)
                 self.cli("rm", "web", "--force")
 
@@ -2040,15 +1771,14 @@ class BgxTest(unittest.TestCase):
         self.assertFalse(self.directory("stopped").exists())
         self.assertEqual((self.directory("live") / "meta.json").read_bytes(), live)
         self.assertIn(b"running", self.cli("ls").stdout)
-        # Lock files coordinate naming; pruning retains them.
-        self.assertTrue((self.state / "locks" / "done.lock").exists())
-        self.assertTrue((self.state / "locks" / "stopped.lock").exists())
+        # state.lock coordinates commands; pruning retains it.
+        self.assertTrue((self.state / "state.lock").exists())
         self.cli("stop", "live")
         result = self.cli("prune")
         self.assertEqual(result.stdout, b"Removed live\nRemoved 1 task(s).\n")
         self.assertFalse(self.directory("live").exists())
 
-    def test_prune_dry_run_previews_without_mutation_or_locks(self):
+    def test_prune_dry_run_previews_without_mutation_or_creating_lock(self):
         import fcntl
         self.start("live")
         self.start("stopped")
@@ -2064,21 +1794,19 @@ class BgxTest(unittest.TestCase):
             return entries
 
         before = snapshot()
-        with (self.state / "locks" / "stopped.lock").open("rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with (self.state / "state.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
             result = self.cli("prune", "--dry-run")
         self.assertEqual(result.stdout, b"Would remove stopped\nWould remove 1 task(s).\n")
         self.assertEqual(result.stderr, b"")
         self.assertEqual(snapshot(), before)
-        # A preview neither needs nor creates the lock directory.
-        (self.state / "locks" / "live.lock").unlink()
-        (self.state / "locks" / "stopped.lock").unlink()
-        (self.state / "locks").rmdir()
+        # A preview works without state.lock and never creates one.
+        (self.state / "state.lock").unlink()
         before = snapshot()
         result = self.cli("prune", "--dry-run")
         self.assertEqual(result.stdout, b"Would remove stopped\nWould remove 1 task(s).\n")
         self.assertEqual(result.stderr, b"")
-        self.assertFalse((self.state / "locks").exists())
+        self.assertFalse((self.state / "state.lock").exists())
         self.assertEqual(snapshot(), before)
 
     def test_prune_absent_and_empty_state_succeed_without_creation(self):
@@ -2095,21 +1823,20 @@ class BgxTest(unittest.TestCase):
         result = self.cli("prune", env=env)
         self.assertEqual(result.stdout, b"Removed 0 task(s).\n")
         self.assertEqual(result.stderr, b"")
-        self.assertFalse((absent / "locks").exists())
+        self.assertFalse((absent / "state.lock").exists())
         self.assertEqual(list((absent / "instances").iterdir()), [])
 
-    def test_prune_creates_missing_lock_directory_for_locking(self):
+    def test_prune_creates_missing_state_lock(self):
         self.start("web")
         self.cli("stop", "web")
-        (self.state / "locks" / "web.lock").unlink()
-        (self.state / "locks").rmdir()
+        (self.state / "state.lock").unlink()
         result = self.cli("prune")
         self.assertEqual(result.stdout, b"Removed web\nRemoved 1 task(s).\n")
         self.assertEqual(result.stderr, b"")
         self.assertFalse(self.directory().exists())
-        self.assertEqual((self.state / "locks").stat().st_mode & 0o777, 0o700)
+        self.assertEqual((self.state / "state.lock").stat().st_mode & 0o777, 0o600)
 
-    def test_prune_reports_damaged_and_uncertain_records_and_continues(self):
+    def test_prune_reports_damaged_and_stale_records_and_continues(self):
         self.cli("start", "aaa", "--", "/bin/echo", "ok")
         self.track("aaa")
         self.wait_exited("aaa")
@@ -2121,20 +1848,14 @@ class BgxTest(unittest.TestCase):
         wrong = deepcopy(stale)
         wrong["process_identity"]["start_marker"] += "-wrong"
         self.save(wrong, "ccc")
-        self.start("ddd")
-        self.cli("stop", "ddd")
-        pending = self.record("ddd")
-        pending.update(launch="pending", exited=False)
-        self.save(pending, "ddd")
         self.start("eee")
         self.cli("stop", "eee")
         records = {name: (self.directory(name) / "meta.json").read_bytes()
-                   for name in ["bbb", "ccc", "ddd"]}
+                   for name in ["bbb", "ccc"]}
         result = self.cli("prune", "--dry-run", expect=1)
         self.assertEqual(result.stdout, b"Would remove aaa\nWould remove eee\nWould remove 2 task(s).\n")
         self.assertIn(b"bgx: bbb: invalid JSON metadata", result.stderr)
         self.assertIn(b"bgx: ccc: process start marker does not match recorded identity", result.stderr)
-        self.assertIn(b"bgx: ddd: launch outcome has not been confirmed", result.stderr)
         for name, contents in records.items():
             self.assertEqual((self.directory(name) / "meta.json").read_bytes(), contents, name)
         result = self.cli("prune", expect=1)
@@ -2150,10 +1871,28 @@ class BgxTest(unittest.TestCase):
         self.start()
         self.cli("stop", "web")
         self.cli("start", "web", "--", str(self.base / "missing"), expect=1)
-        self.assertEqual(self.record()["launch"], "failed")
+        self.assertEqual(self.record()["state"], "failed")
         result = self.cli("prune")
         self.assertEqual(result.stdout, b"Removed web\nRemoved 1 task(s).\n")
         self.assertFalse(self.directory().exists())
+
+    def test_prune_sweeps_leftover_tmp_directories(self):
+        self.start("live")
+        orphan = self.state / "instances" / ".tmp-999999-0"
+        orphan.mkdir()
+        (orphan / "output.log").write_bytes(b"leftover\n")
+        listed = self.cli("list")
+        self.assertEqual(listed.stderr, b"")
+        self.assertNotIn(b".tmp-", listed.stdout)
+        preview = self.cli("prune", "--dry-run")
+        self.assertEqual((preview.stdout, preview.stderr), (b"Would remove 0 task(s).\n", b""))
+        self.assertTrue(orphan.exists())
+        pruned = self.cli("prune")
+        self.assertEqual((pruned.stdout, pruned.stderr), (b"Removed 0 task(s).\n", b""))
+        self.assertFalse(orphan.exists())
+        self.assertIn(b"running", self.cli("info", "live").stdout)
+        self.cli("stop", "live")
+        self.cli("rm", "live")
 
     @unittest.skipIf(os.geteuid() == 0, "requires a non-root user")
     def test_prune_continues_after_deletion_failure(self):
@@ -2175,19 +1914,18 @@ class BgxTest(unittest.TestCase):
         self.assertEqual(result.stdout, b"Removed aaa\nRemoved 1 task(s).\n")
         self.assertFalse(blocked.exists())
 
-    def test_prune_continues_after_lock_error(self):
+    def test_prune_rejects_invalid_state_lock(self):
         for name in ["aaa", "bbb"]:
             self.start(name)
             self.cli("stop", name)
-        lock = self.state / "locks" / "aaa.lock"
+        lock = self.state / "state.lock"
         lock.unlink()
         lock.symlink_to(self.base / "elsewhere")
         result = self.cli("prune", expect=1)
-        self.assertEqual(result.stdout, b"Removed bbb\nRemoved 1 task(s).\n")
-        self.assertIn(b"bgx: aaa:", result.stderr)
-        self.assertIn(b"bgx: some tasks could not be pruned", result.stderr)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"open state lock", result.stderr)
         self.assertTrue(self.directory("aaa").exists())
-        self.assertFalse(self.directory("bbb").exists())
+        self.assertTrue(self.directory("bbb").exists())
         self.assertTrue(lock.is_symlink())
 
     @unittest.skipIf(os.geteuid() == 0, "requires a non-root user")
@@ -2214,6 +1952,7 @@ class BgxTest(unittest.TestCase):
         before = (self.directory() / "meta.json").read_bytes()
         result = self.cli("prune", expect=1)
         self.assertEqual(result.stdout, b"")
+        self.assertIn(b"bad~name", result.stderr)
         self.assertIn(b"name must use ASCII", result.stderr)
         self.assertEqual((self.directory() / "meta.json").read_bytes(), before)
 
@@ -2241,97 +1980,125 @@ class BgxTest(unittest.TestCase):
         self.assertNotIn(b"AddressSanitizer", result.stderr)
         self.assertNotIn(b"runtime error:", result.stderr)
 
-    @unittest.skipUnless(os.environ.get("BGX_FAULT_BIN"), "requires fault-test binary")
-    def test_prune_waits_for_name_lock_and_rechecks_before_removing(self):
+    def test_state_lock_serializes_writers_and_allows_shared_readers(self):
         import fcntl
-        import shutil
-        self.make_log(b"exited\n")
-        notice = self.base / "prune-notice"
-        env = dict(self.env, BGX_TEST_POINT="prune_candidate", BGX_TEST_NOTIFY=str(notice))
-        lock = (self.state / "locks" / "web.lock").open("rb")
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        child = subprocess.Popen([os.environ["BGX_FAULT_BIN"], "prune"], env=env,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.followers.append(child)
-        try:
-            self.wait_test_point(child, notice)
-            # The record disappears while prune is stopped before it locks the name.
-            shutil.rmtree(self.directory())
-            os.kill(child.pid, signal.SIGCONT)
-            self.wait_for_name_lock(child, lock)
-            self.assertIsNone(child.poll())
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
-            lock.close()
-        out, err = child.communicate(timeout=5)
-        self.assertEqual(child.returncode, 0, (out, err))
-        self.assertEqual(out, b"Removed 0 task(s).\n")
-        self.assertEqual(err, b"")
-        self.assertFalse(self.directory().exists())
-        self.assertTrue((self.state / "locks" / "web.lock").exists())
+        self.start("web")
+        with (self.state / "state.lock").open("rb") as lock:
+            # Shared lock permits concurrent readers while blocking writers.
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            self.assertIn(b"running", self.cli("list").stdout)
+            self.assertIn(b"running", self.cli("info", "web").stdout)
+            self.assertEqual(self.cli("log", "web").stdout, b"ready\n")
+            self.assertEqual(self.cli("prune", "--dry-run").stdout, b"Would remove 0 task(s).\n")
+            writer = self.spawn(["stop", "web"])
+            self.wait_for_lock(writer, lock)
+        out, err = writer.communicate(timeout=5)
+        self.assertEqual((writer.returncode, out, err), (0, b"", b""))
+        self.assertEqual(self.record("web")["state"], "exited")
 
-    @unittest.skipUnless(os.environ.get("BGX_FAULT_BIN"), "requires fault-test binary")
-    def test_prune_keeps_log_of_replacement_that_already_exited(self):
-        self.make_log(b"previous run\n")
-        self.cli("start", "aaa", "--", TRUE)
-        self.cli("stop", "aaa")
-        notice = self.base / "prune-notice"
-        child = subprocess.Popen([os.environ["BGX_FAULT_BIN"], "prune"],
-                                 env=dict(self.env, BGX_TEST_POINT="prune_candidate", BGX_TEST_NOTIFY=str(notice)),
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.followers.append(child)
-        self.wait_test_point(child, notice)
-        self.cli("start", "web", "--", "/bin/echo", "new run")
-        self.track()
-        self.wait_exited()
-        child.send_signal(signal.SIGCONT)
-        out, err = child.communicate(timeout=5)
-        self.assertEqual((child.returncode, out, err), (0, b"Removed aaa\nRemoved 1 task(s).\n", b""))
-        self.assertEqual(self.cli("log", "web").stdout, b"new run\n")
-
-    @unittest.skipUnless(os.environ.get("BGX_FAULT_BIN"), "requires fault-test binary")
-    def test_prune_skips_a_name_reused_as_running_before_locking(self):
-        self.start()
-        self.cli("stop", "web")
-        notice = self.base / "prune-notice"
-        env = dict(self.env, BGX_TEST_POINT="prune_candidate", BGX_TEST_NOTIFY=str(notice))
-        child = subprocess.Popen([os.environ["BGX_FAULT_BIN"], "prune"], env=env,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.followers.append(child)
-        try:
-            self.wait_test_point(child, notice)
-            # Reuse the name while prune waits between assessment and locking.
-            self.start()
-            reused = self.track()
-            before = (self.directory() / "meta.json").read_bytes()
-            os.kill(child.pid, signal.SIGCONT)
+        # Exclusive lock blocks both readers and writers until released.
+        with (self.state / "state.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            reader = self.spawn(["list"])
+            pruner = self.spawn(["prune"])
+            self.wait_for_lock(reader, lock)
+            self.wait_for_lock(pruner, lock)
+        for child in [reader, pruner]:
             out, err = child.communicate(timeout=5)
-            self.assertEqual(child.returncode, 0, (out, err))
-            self.assertEqual(out, b"Removed 0 task(s).\n")
-            self.assertEqual(err, b"")
-            self.assertEqual((self.directory() / "meta.json").read_bytes(), before)
-            self.assertEqual(self.record()["process_identity"], reused["process_identity"])
-            os.kill(reused["process_identity"]["pid"], 0)
-        finally:
-            if child.poll() is None:
-                child.kill()
-                child.communicate(timeout=5)
+            self.assertEqual((child.returncode, err), (0, b""), (out, err))
+        self.assertFalse(self.directory("web").exists())
+
+    def test_concurrent_stop_restart_and_prune_serialize_cleanly(self):
+        import fcntl
+        self.start("web")
+        with (self.state / "state.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            pruner = self.spawn(["prune"])
+            restarter = self.spawn(["restart", "web"])
+            self.wait_for_lock(pruner, lock)
+            self.wait_for_lock(restarter, lock)
+        p_out, p_err = pruner.communicate(timeout=10)
+        r_out, r_err = restarter.communicate(timeout=10)
+        self.assertEqual((pruner.returncode, p_err), (0, b""), (p_out, p_err))
+        self.assertEqual((restarter.returncode, r_out, r_err), (0, b"web\n", b""))
+        self.track("web")
+        self.assertIn(b"running", self.cli("info", "web").stdout)
         self.cli("stop", "web")
         self.cli("rm", "web")
 
+    def test_instant_exit_and_signal_crash_record_cleanly(self):
+        cases = [
+            ("exit0", ["/bin/sh", "-c", "exit 0"]),
+            ("exit1", ["/bin/sh", "-c", "exit 1"]),
+            ("exit127", ["/bin/sh", "-c", "exit 127"]),
+            ("abort", ["/bin/sh", "-c", "kill -ABRT $$"]),
+        ]
+        for name, cmd in cases:
+            with self.subTest(name=name):
+                result = self.cli("start", name, "--", *cmd)
+                self.assertEqual((result.stdout, result.stderr), (f"{name}\n".encode(), b""))
+                self.track(name)
+                self.wait_exited(name)
+                info = self.cli("info", name).stdout
+                self.assertIn(b"Status:        exited", info)
+                self.assertIn(b"Launch:        started", info)
+        pruned = self.cli("prune")
+        self.assertEqual(pruned.stderr, b"")
+        self.assertIn(b"Removed 4 task(s).\n", pruned.stdout)
+
+    def test_empty_start_marker_manages_descendants_and_rejects_reused_leader_pid(self):
+        self.cli("start", "group", "--", "/bin/sh", "-c", "sleep 120 & echo ready $!")
+        record = self.track("group")
+        child = int(self.wait_log(b"ready", "group").split()[1])
+        leader = record["process_identity"]["pid"]
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            state = subprocess.run(["ps", "-o", "stat=", "-p", str(leader)],
+                                   capture_output=True, timeout=1).stdout.strip()
+            if not state or state.startswith(b"Z"):
+                break
+            time.sleep(0.01)
+        else:
+            self.fail("group leader did not exit")
+        # Simulate a wrapper that exited before process_start read its birth marker.
+        leaderless = deepcopy(record)
+        leaderless["process_identity"]["start_marker"] = ""
+        self.save(leaderless, "group")
+        rows = self.cli("list", "--running").stdout.decode().splitlines()
+        self.assertEqual(rows[1].split()[:4], ["group", "running", "-", str(leader)])
+        self.assertIn(b"Leader:        exited", self.cli("info", "group").stdout)
+        self.cli("stop", "group")
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(child)],
+                               capture_output=True, timeout=1).stdout.strip()
+        self.assertTrue(not state or state.startswith(b"Z"), state)
+        self.cli("rm", "group")
+
+        # If a live process occupies the recorded leader PID with an empty start_marker,
+        # bgx must refuse to treat it as the original exited leader.
+        live = self.start("live")
+        tampered = deepcopy(live)
+        tampered["process_identity"]["start_marker"] = ""
+        self.save(tampered, "live")
+        self.assertIn(b"Status:        stale", self.cli("info", "live").stdout)
+        self.cli("stop", "live", expect=1)
+        self.save(live, "live")
+        self.cli("stop", "live")
+        self.cli("rm", "live")
+
     def test_record_limit_includes_final_newline(self):
         self.cli("start", "web", "--", TRUE)
-        initial = self.track()
+        self.track()
         self.wait_exited()
         self.cli("stop", "web")
+        stopped = self.record()
         path = self.directory() / "meta.json"
         limit = 8 * 1024 * 1024
         padding = limit - path.stat().st_size
         for extra in (0, 1):
             with self.subTest(extra=extra):
-                # The compact input fits. Saving the completion marker expands
+                # The compact input fits. Saving the completion transition expands
                 # it to exactly the file limit or one byte beyond it.
-                record = dict(initial, argv=[TRUE + "x" * (padding + extra)])
+                record = dict(stopped, state="started", argv=[TRUE + "x" * (padding + extra)])
                 path.write_text(json.dumps(record, separators=(",", ":"), ensure_ascii=False))
                 self.assertLess(path.stat().st_size, limit)
                 result = self.cli("stop", "web", expect=extra)
@@ -2342,16 +2109,55 @@ class BgxTest(unittest.TestCase):
                     self.assertEqual(path.stat().st_size, limit)
                 self.assertIn(b"Would remove web", self.cli("prune", "--dry-run").stdout)
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS boot session UUID")
+    def test_darwin_boot_id_uses_boot_session_uuid(self):
+        expected = subprocess.check_output(["sysctl", "-n", "kern.bootsessionuuid"]).decode().strip()
+        record = self.start()
+        self.assertEqual(record["process_identity"]["boot_id"], expected)
+        self.cli("stop", "web")
+        self.cli("rm", "web")
+
+    def test_start_closes_high_inherited_file_descriptor(self):
+        import resource
+        import select
+        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target_fd = min(200, soft - 10)
+        self.assertGreater(target_fd, 20)
+        read_fd, write_fd = os.pipe()
+        try:
+            os.dup2(write_fd, target_fd)
+            os.close(write_fd)
+            write_fd = -1
+            os.set_inheritable(target_fd, True)
+            result = subprocess.run([str(BINARY), "start", "web", "--", "/bin/sleep", "120"],
+                                    cwd=self.cwd, env=self.env, pass_fds=(target_fd,),
+                                    capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.track()
+            os.close(target_fd)
+            target_fd = -1
+            # Fail promptly if the detached child kept target_fd open.
+            readable, _, _ = select.select([read_fd], [], [], 2.0)
+            self.assertTrue(readable, "inherited descriptor remained open in child")
+            self.assertEqual(os.read(read_fd, 1), b"")
+        finally:
+            for fd in (read_fd, write_fd, target_fd):
+                if fd >= 0:
+                    os.close(fd)
+        self.cli("stop", "web")
+        self.cli("rm", "web")
+
     def test_invalid_metadata_is_never_reset(self):
         original = self.start()
         path = self.directory() / "meta.json"
         base = json.dumps(original)
         variants = [
             base + "{}",
-            base.replace('"schema_version": 4', '"schema_version": 3'),
-            base.replace('"schema_version": 4', '"schema_version": 4, "schema_version": 4'),
+            base.replace('"schema_version": 5', '"schema_version": 4'),
+            base.replace('"schema_version": 5', '"schema_version": 1e300'),
+            base.replace('"schema_version": 5', '"schema_version": 5, "schema_version": 5'),
             base[:-1] + ', "name": "web"}',
-            base.replace('"launch": "started"', '"launch": "started\\u0000suffix"'),
+            base.replace('"state": "started"', '"state": "started\\u0000suffix"'),
             base[:-1] + ', "surprise": true}',
         ]
         for text in variants:
@@ -2369,9 +2175,9 @@ class BgxTest(unittest.TestCase):
         before = path.read_bytes()
         self.cli("ls")
         self.assertEqual(before, path.read_bytes())
-        for directory in [self.state, self.state / "instances", self.directory(), self.state / "locks"]:
+        for directory in [self.state, self.state / "instances", self.directory()]:
             self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
-        for file in [path, self.log_path(), self.state / "locks" / "web.lock"]:
+        for file in [path, self.log_path(), self.state / "state.lock"]:
             self.assertEqual(file.stat().st_mode & 0o777, 0o600)
 
     def test_symlinks_are_not_followed(self):

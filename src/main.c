@@ -39,7 +39,7 @@ static const struct {
      "Process names in order, continuing after errors; any failure makes the command exit nonzero.\n", {NULL}},
     [CMD_STOP] = {"stop", "stop {NAME [NAME...] | --all}", "Stop background commands and their process groups.",
      "Send TERM, wait up to 5 seconds, then KILL if needed. Keep records and logs.\n"
-     "--all selects recorded runs and skips replacements. Use it without names.\n"
+     "--all stops all safely identifiable recorded runs. Use it without names.\n"
      "Already-exited runs are harmless; stale, unknown, or unreadable records report errors.\n"
      "Process names in order, continuing after errors; any failure makes the command exit nonzero.\n", {NULL}},
     [CMD_RENAME] = {"rename", "rename OLD NEW", "Rename a run, keeping its process and log.",
@@ -52,16 +52,16 @@ static const struct {
     [CMD_INFO] = {"info", "info NAME", "Show a task's record and current status.",
      "Show recorded process IDs, leader status, start time, uptime, directory, command, and log path.\n"
      "Recorded IDs are historical metadata, not proof that a process is still running.\n"
-     "Startup failures include their diagnostics; pending launches have unknown status.\n", {NULL}},
+     "Startup failures include their diagnostics.\n", {NULL}},
     [CMD_REMOVE] = {"remove", "remove NAME [NAME...] [--force]", "Remove run records and logs.",
      "Runs must have exited. --force applies to every name and deletes data without stopping processes.\n"
      "Process names in order, continuing after errors; any failure makes the command exit nonzero.\n", {"rm"}},
     [CMD_PRUNE] = {"prune", "prune [--dry-run]", "Remove records and logs for tasks that have exited.",
-     "Only tasks assessed as exited qualify; running or replaced tasks are skipped and no\n"
+     "Only tasks assessed as exited qualify; running tasks are skipped and no\n"
      "processes are signalled. Stale or unknown identity, unreadable records, and failed\n"
      "deletions are reported by name and make the command exit nonzero after other\n"
      "eligible tasks are removed.\n"
-     "--dry-run lists what would be removed without changing files or waiting on locks.\n", {NULL}},
+     "--dry-run lists what would be removed without changing files.\n", {NULL}},
     [CMD_LOG] = {"log", "log NAME [--clear | [--tail N] [-f|--follow]]", "Print, follow, or clear a command's log.",
      "Print the full log by default, or the last N lines with --tail N.\n"
      "N must be a nonnegative integer; 0 prints nothing.\n"
@@ -239,11 +239,7 @@ static int parse_arguments(int argc, char **argv, Arguments *out, Error *err) {
 }
 
 static Status task_status(const Record *record, bool *leader_alive, Error *err) {
-    if (record->launch == PENDING) {
-        fail(err, "launch outcome has not been confirmed");
-        return UNKNOWN;
-    }
-    if (record->exited) return EXITED;
+    if (record->state != REC_STARTED) return EXITED;
     return process_inspect(&record->identity, leader_alive, err);
 }
 
@@ -252,36 +248,9 @@ static int unsafe_status(const char *name, Status state, Error *err) {
                 status_name(state), name);
 }
 
-typedef struct {
-    Store *store;
-    Record *record;
-} ReleaseContext;
-
-/* The sole pending record must identify the child durably before it may exec. */
-static int persist_release(void *context, const Identity *identity, Error *err) {
-    ReleaseContext *release = context;
-    release->record->has_identity = true;
-    release->record->identity = *identity;
-    if (bgx_test_fault("save_release")) return fail(err, "injected release identity write failure");
-    return store_save(release->store, release->record, NULL, err);
-}
-
-/* There is no previous definition to restore. A failed launch retains only its
-   own diagnostics. Unconfirmed execution or cleanup remains pending/unknown. */
-static void save_launch_error(Store *s, Record *record, bool cleared, Error *err) {
-    record->launch = cleared ? FAILED : PENDING;
-    record->exited = cleared;
-    snprintf(record->error, sizeof(record->error), "%s", err->text);
-    Error stored = {0};
-    int rc = bgx_test_fault("save_diagnostics")
-                 ? fail(&stored, "injected diagnostics write failure")
-                 : store_save(s, record, NULL, &stored);
-    if (rc) append_error(err, "; could not save diagnostics: %.120s", stored.text);
-}
-
 static int launch_task(Store *s, const char *name, char **argv, int argc,
                        const char *cwd, Error *err) {
-    Record record = {.launch = PENDING, .started = time(NULL)};
+    Record record = {.state = REC_FAILED, .started = time(NULL)};
     record.name = strdup(name);
     record.cwd = strdup(cwd);
     record.argv = calloc((size_t)argc + 1, sizeof(*record.argv));
@@ -290,49 +259,33 @@ static int launch_task(Store *s, const char *name, char **argv, int argc,
         return fail(err, "out of memory");
     }
     if (record.started < 0) { record_free(&record); return fail(err, "cannot read current time"); }
+    if (generate_run_id(record.run_id, err)) { record_free(&record); return -1; }
     for (int i = 0; i < argc; ++i) {
         record.argv[record.argc] = strdup(argv[i]);
         if (!record.argv[record.argc]) { record_free(&record); return fail(err, "out of memory"); }
         record.argc++;
     }
-    int rc = -1;
-    int logfd = store_create_log(s, name, err);
-    if (logfd < 0) goto done;
-    if (store_save(s, &record, NULL, err)) {
-        close(logfd);
-        save_launch_error(s, &record, true, err);
-        goto done;
-    }
-    bgx_test_point("launch_prepared");
-    ReleaseContext release = {s, &record};
+    char tmp[80] = {0};
+    int logfd = store_prepare_tmp(s, tmp, err);
+    if (logfd < 0) { record_free(&record); return -1; }
     Identity identity = {0};
-    LaunchResult launch = process_start(record.argv, logfd, persist_release, &release, &identity, err);
+    bool exited_immediately = false;
+    int started = process_start(record.argv, logfd, &identity, &exited_immediately, err);
     close(logfd);
-    if (identity.pid > 0) {
+    int rc = -1;
+    if (!started) {
+        record.state = exited_immediately ? REC_EXITED : REC_STARTED;
         record.has_identity = true;
         record.identity = identity;
+        rc = store_publish_tmp(s, tmp, &record, err);
+        if (rc) append_error(err, "; command started (PID %ld) but could not be recorded", (long)identity.pid);
+    } else {
+        record.state = REC_FAILED;
+        snprintf(record.error, sizeof(record.error), "%s", err->text);
+        Error save_err = {0};
+        if (store_publish_tmp(s, tmp, &record, &save_err))
+            append_error(err, "; could not save diagnostics: %.120s", save_err.text);
     }
-    if (launch != LAUNCH_OK) {
-        save_launch_error(s, &record, launch == LAUNCH_FAILED, err);
-        goto done;
-    }
-    bgx_test_point("before_commit");
-    record.launch = STARTED;
-    bool published = false;
-    rc = bgx_test_fault("save_identity")
-             ? fail(err, "injected metadata write failure")
-             : store_save(s, &record, &published, err);
-    if (rc && published) {
-        /* Exec and publication are confirmed. Do not roll back a record readers
-           may already have seen or kill its process on a directory sync error. */
-        append_error(err, "; command started and is recorded; inspect it with bgx info %s", name);
-    } else if (rc) {
-        Error cleanup = {0};
-        bool cleared = process_abort_launch(&identity, &cleanup) == 0;
-        if (!cleared) append_error(err, "; cleanup failed: %.140s", cleanup.text);
-        save_launch_error(s, &record, cleared, err);
-    }
-done:
     record_free(&record);
     return rc;
 }
@@ -345,8 +298,6 @@ static int start_locked(Store *s, const char *name, Record *record, int argc, ch
     }
     char *cwd = getcwd(NULL, 0);
     if (!cwd) return syserr(err, "get working directory");
-    /* Validate arguments and the old run before retiring its directory. Readers
-       with a pinned directory/log cannot accidentally bind to the new run. */
     int rc = record->name ? store_remove(s, name, err) : 0;
     if (!rc) rc = launch_task(s, name, argv, argc, cwd, err);
     free(cwd);
@@ -358,9 +309,9 @@ static int stop_locked(Store *s, const char *name, Record *record, Error *err) {
     if (state == RUNNING) {
         if (process_stop(&record->identity, err)) return -1;
     } else if (state != EXITED) return unsafe_status(name, state, err);
-    if (record->exited) return 0;
-    record->exited = true;
-    return store_save(s, record, NULL, err);
+    if (record->state != REC_STARTED) return 0;
+    record->state = REC_EXITED;
+    return store_save(s, record, err);
 }
 
 static int remove_locked(Store *s, const char *name, Record *record, Error *err) {
@@ -371,11 +322,8 @@ static int remove_locked(Store *s, const char *name, Record *record, Error *err)
 }
 
 static int restart_locked(Store *s, const char *name, Record *record, Error *err) {
-    /* Enter each run's absolute directory before stopping it. The batch's
-       store was opened relative to the invocation directory before any chdir. */
     if (chdir(record->cwd)) return syserr(err, "enter recorded working directory");
     if (stop_locked(s, name, record, err)) return -1;
-    bgx_test_point("restart_stopped");
     return start_locked(s, name, record, (int)record->argc, record->argv, err);
 }
 
@@ -422,7 +370,7 @@ static int print_log(int fd, const uintmax_t *tail, Error *err) {
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) return syserr(err, "read log");
         if (!n) break;
-        if (write_all(STDOUT_FILENO, buffer, (size_t)n, err)) return -1;
+        if (write_all(STDOUT_FILENO, buffer, (size_t)n, err)) return errno == EPIPE ? 0 : -1;
         remaining -= n;
     }
     return 0;
@@ -440,7 +388,6 @@ static int follow_log(int fd, const uintmax_t *tail, Error *err) {
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) return syserr(err, "read log");
         if (n > 0) {
-            /* A closed downstream pipe completes the view without a diagnostic. */
             if (write_all(STDOUT_FILENO, buffer, (size_t)n, err)) return errno == EPIPE ? 0 : -1;
             continue;
         }
@@ -456,10 +403,10 @@ static int follow_log(int fd, const uintmax_t *tail, Error *err) {
 }
 
 static int clear_log(Store *s, const char *name, Error *err) {
-    int lock;
-    int locked = store_lock_existing(s, name, &lock, err);
-    if (locked < 0) return -1;
-    if (locked == 1) return fail(err, "instance not found");
+    int exists = store_exists(s, name, err);
+    if (exists < 0) return -1;
+    if (!exists) return fail(err, "instance not found");
+    if (store_ensure_write_lock(s, err)) return -1;
     Record record;
     int fd = store_log(s, name, true, &record, err);
     int rc = -1;
@@ -472,13 +419,12 @@ static int clear_log(Store *s, const char *name, Error *err) {
         close(fd);
     }
     record_free(&record);
-    close(lock);
     return rc;
 }
 
 static int log_instance(const Arguments *args, Error *err) {
     Store s;
-    int opened = store_open(&s, false, err);
+    int opened = store_open(&s, args->clear_log ? STORE_WRITE : STORE_READ, err);
     if (opened < 0) return -1;
     if (opened == 1) return fail(err, "instance not found");
     if (args->clear_log) {
@@ -489,7 +435,7 @@ static int log_instance(const Arguments *args, Error *err) {
     Record record;
     int fd = store_log(&s, args->name, false, &record, err);
     record_free(&record);
-    store_close(&s);
+    store_close(&s); /* Release shared lock before streaming/following. */
     if (fd < 0) return -1;
     const uintmax_t *tail = args->has_tail ? &args->tail_lines : NULL;
     int rc = args->follow ? follow_log(fd, tail, err) : print_log(fd, tail, err);
@@ -541,7 +487,7 @@ static int print_info(const Record *record, const char *log_path, Error *err) {
     if (state == RUNNING) format_uptime(record->started, uptime);
     printf("%-14s %s\n", "Name:", record->name);
     printf("%-14s %s\n", "Status:", status_name(state));
-    printf("%-14s %s\n", "Launch:", launch_state_name(record->launch));
+    printf("%-14s %s\n", "Launch:", record->state == REC_FAILED ? "failed" : "started");
     if ((state == STALE || state == UNKNOWN) && observation.text[0])
         printf("%-14s %s\n", "Reason:", observation.text);
     printf("%-14s %s\n", "Recorded PID:", pid);
@@ -558,53 +504,43 @@ static int print_info(const Record *record, const char *log_path, Error *err) {
 
 static int info_instance(const char *name, Error *err) {
     Store s;
-    int opened = store_open(&s, false, err);
+    int opened = store_open(&s, STORE_READ, err);
     if (opened < 0) return -1;
     if (opened == 1) return fail(err, "instance not found");
     Record record;
     int loaded = store_load(&s, name, &record, err);
     char *path = loaded == 0 ? store_log_path(&s, name, err) : NULL;
+    store_close(&s); /* Release shared lock before inspecting the process. */
     int rc = -1;
     if (loaded == 1) fail(err, "instance not found");
     else if (!loaded && path) rc = print_info(&record, path, err);
     record_free(&record);
     free(path);
-    store_close(&s);
     return rc;
 }
 
 static int mutate_name(Store *s, const Arguments *args, const char *name, Error *err) {
     Command command = args->command;
-    int rc = -1, lock = -1;
-    bool automatic = command == CMD_START && !name;
+    int rc = -1;
     char generated[30];
-    for (unsigned tries = 0; tries < 100; ++tries) {
-        if (automatic) {
+    if (command == CMD_START && !name) {
+        bool allocated = false;
+        for (unsigned tries = 0; tries < 100; ++tries) {
             if (generate_name(args->program_argv[0], generated, err)) goto done;
-            if (tries == 0 && bgx_test_fault("name_collision"))
-                memcpy(generated + strlen(generated) - 4, "0000", 4);
-            name = generated;
+            int occupied = store_exists(s, generated, err);
+            if (occupied < 0) goto done;
+            if (!occupied) { name = generated; allocated = true; break; }
         }
-        bgx_test_point("before_name_lock");
-        if (command != CMD_START) {
-            int locked = store_lock_existing(s, name, &lock, err);
-            if (locked < 0) goto done;
-            if (locked == 1) {
-                rc = args->force ? 0 : fail(err, "instance not found");
-                goto done;
-            }
-            break;
+        if (!allocated) { fail(err, "could not allocate an unused name"); goto done; }
+    } else if (command != CMD_START) {
+        int exists = store_exists(s, name, err);
+        if (exists < 0) goto done;
+        if (!exists) {
+            rc = args->force ? 0 : fail(err, "instance not found");
+            goto done;
         }
-        lock = store_lock(s, name, err);
-        if (lock < 0) goto done;
-        if (!automatic) break;
-        int occupied = store_exists(s, name, err);
-        if (occupied < 0) goto done;
-        if (!occupied) break;
-        close(lock);
-        lock = -1;
+        if (store_ensure_write_lock(s, err)) goto done;
     }
-    if (lock < 0) { fail(err, "could not allocate an unused name"); goto done; }
     if (command == CMD_REMOVE && args->force) {
         rc = store_remove(s, name, err);
     } else {
@@ -629,7 +565,6 @@ static int mutate_name(Store *s, const Arguments *args, const char *name, Error 
     }
 done:
     if (rc) report_error(name, err);
-    if (lock >= 0) close(lock);
     return rc;
 }
 
@@ -638,7 +573,7 @@ static int mutate_instances(const Arguments *args) {
         fputs("bgx: --force deletes records and logs only; no processes will be stopped; old processes may still be running.\n", stderr);
     Store s;
     Error open_error = {0};
-    int opened = store_open(&s, args->command == CMD_START, &open_error);
+    int opened = store_open(&s, args->command == CMD_START ? STORE_CREATE : STORE_WRITE, &open_error);
     if (opened == 1 && args->force) return 0;
     if (opened == 1) fail(&open_error, "instance not found");
 
@@ -654,10 +589,6 @@ static int mutate_instances(const Arguments *args) {
         } else if (mutate_name(&s, args, name, &detail)) {
             failed = true;
         }
-        if (args->command == CMD_RESTART && process_launch_interrupted()) {
-            failed = true;
-            break;
-        }
     }
     store_close(&s);
     return failed ? 1 : 0;
@@ -665,20 +596,15 @@ static int mutate_instances(const Arguments *args) {
 
 static int rename_instance(const char *name, const char *new_name, Error *err) {
     Store s;
-    int opened = store_open(&s, false, err);
+    int opened = store_open(&s, STORE_WRITE, err);
     if (opened < 0) return -1;
     if (opened == 1) return fail(err, "instance not found");
-    int first = -1, second = -1, rc = -1;
+    int rc = -1;
     Record record = {0};
-    if (store_open_locks(&s, err)) goto done;
-    /* Every rename takes the pair in the same order, including opposite moves. */
-    bool ordered = strcmp(name, new_name) < 0;
-    first = store_lock(&s, ordered ? name : new_name, err);
-    if (first < 0) goto done;
-    if (strcmp(name, new_name)) {
-        second = store_lock(&s, ordered ? new_name : name, err);
-        if (second < 0) goto done;
-    }
+    int exists = store_exists(&s, name, err);
+    if (exists < 0) goto done;
+    if (!exists) { fail(err, "instance not found"); goto done; }
+    if (store_ensure_write_lock(&s, err)) goto done;
     int loaded = store_load(&s, name, &record, err);
     if (loaded < 0) goto done;
     if (loaded == 1) { fail(err, "instance not found"); goto done; }
@@ -687,172 +613,195 @@ static int rename_instance(const char *name, const char *new_name, Error *err) {
     rc = !strcmp(name, new_name) ? 0 : store_rename(&s, name, new_name, err);
 done:
     record_free(&record);
-    if (second >= 0) close(second);
-    if (first >= 0) close(first);
     store_close(&s);
     return rc;
 }
 
-/* Record only the identity of a selected run, never its full argv or log.
-   The file also distinguishes failed launches that never acquired a PID. */
 typedef struct {
-    const char *name;
-    Identity identity;
-    dev_t device;
-    ino_t inode;
-} RunTarget;
-
-static bool matches_target(const RunTarget *target, const Record *record) {
-    const Identity *a = &target->identity, *b = &record->identity;
-    return target->device == record->meta_device && target->inode == record->meta_inode &&
-           a->pid == b->pid && a->pgid == b->pgid &&
-           !strcmp(a->birth, b->birth) && !strcmp(a->boot, b->boot);
-}
-
-/* 1: eligible, 0: skip, -1: report an error for this name. */
-static int can_prune(const Record *record, Error *err) {
-    Status state = task_status(record, NULL, err);
-    if (state == EXITED) return 1;
-    if (state == RUNNING) return 0;
-    if (!err->text[0]) fail(err, "%s", status_name(state));
-    return -1;
-}
-
-/* Return 1 for a removal, 0 for a successful stop or skip, -1 on error. */
-static int apply_target(Store *s, Command command, const RunTarget *target, Error *err) {
-    const char *name = target->name;
-    int lock = store_lock(s, name, err);
-    if (lock < 0) return -1;
+    char *name;
     Record record;
-    int loaded = store_load(s, name, &record, err);
-    int rc = loaded < 0 ? -1 : 0;
-    if (!loaded && matches_target(target, &record)) {
-        if (command == CMD_STOP) {
-            rc = stop_locked(s, name, &record, err);
-        } else {
-            rc = can_prune(&record, err);
-            if (rc == 1 && store_remove(s, name, err)) rc = -1;
-        }
+    bool loaded;
+    Error load_error;
+} SnapshotEntry;
+
+static void free_snapshot(SnapshotEntry *entries, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        free(entries[i].name);
+        record_free(&entries[i].record);
     }
-    record_free(&record);
-    close(lock);
-    return rc;
+    free(entries);
+}
+
+static int load_snapshot(Store *s, void (*report_invalid)(const char *, const Error *),
+                         SnapshotEntry **out_entries, size_t *out_count, bool *partial, Error *err) {
+    *out_entries = NULL;
+    *out_count = 0;
+    if (partial) *partial = false;
+    char **names = NULL;
+    size_t count = 0;
+    int rc = store_names(s, &names, &count, report_invalid, err);
+    if (rc < 0) {
+        for (size_t i = 0; i < count; ++i) free(names[i]);
+        free(names);
+        return -1;
+    }
+    if (rc == 1 && partial) *partial = true;
+    SnapshotEntry *entries = count ? calloc(count, sizeof(*entries)) : NULL;
+    if (count && !entries) {
+        for (size_t i = 0; i < count; ++i) free(names[i]);
+        free(names);
+        return fail(err, "out of memory");
+    }
+    size_t used = 0;
+    for (size_t i = 0; i < count; ++i) {
+        SnapshotEntry entry = {.name = names[i]};
+        int loaded = store_load(s, names[i], &entry.record, &entry.load_error);
+        if (loaded == 1) { free(entry.name); continue; }
+        entry.loaded = loaded == 0;
+        entries[used++] = entry;
+    }
+    free(names);
+    *out_entries = entries;
+    *out_count = used;
+    return 0;
+}
+
+static int prune_dry_run(Error *err) {
+    Store s;
+    int opened = store_open(&s, STORE_READ, err);
+    if (opened < 0) return -1;
+    SnapshotEntry *entries = NULL;
+    size_t count = 0, removed = 0;
+    bool failed = false;
+    int rc = opened == 1 ? 0 : load_snapshot(&s, NULL, &entries, &count, NULL, err);
+    store_close(&s); /* Release shared lock before inspecting processes. */
+    if (!rc) {
+        for (size_t i = 0; i < count; ++i) {
+            if (!entries[i].loaded) {
+                report_error(entries[i].name, &entries[i].load_error);
+                failed = true;
+                continue;
+            }
+            Error detail = {0};
+            Status state = task_status(&entries[i].record, NULL, &detail);
+            if (state == EXITED) {
+                printf("Would remove %s\n", entries[i].name);
+                removed++;
+            } else if (state != RUNNING) {
+                if (!detail.text[0]) fail(&detail, "%s", status_name(state));
+                report_error(entries[i].name, &detail);
+                failed = true;
+            }
+        }
+        printf("Would remove %zu task(s).\n", removed);
+        if (fflush(stdout)) rc = syserr(err, "write output");
+    }
+    free_snapshot(entries, count);
+    if (rc) return -1;
+    return failed ? fail(err, "some tasks could not be pruned") : 0;
 }
 
 static int mutate_all(Command command, bool dry_run, Error *err) {
+    if (command == CMD_PRUNE && dry_run) return prune_dry_run(err);
     Store s;
-    int opened = store_open(&s, false, err);
+    int opened = store_open(&s, STORE_WRITE, err);
     if (opened < 0) return -1;
     char **names = NULL;
-    size_t count = 0, selected = 0, removed = 0;
+    size_t count = 0, removed = 0;
     bool failed = false;
     int rc = opened == 1 ? 0 : store_names(&s, &names, &count, NULL, err);
-    RunTarget *targets = NULL;
-    if (rc || !count) goto done;
-    targets = calloc(count, sizeof(*targets));
-    if (!targets) {
-        rc = fail(err, "out of memory");
-        goto done;
+    if (!rc && opened == 0) {
+        bool had_lock = s.lock >= 0;
+        if (count && store_ensure_write_lock(&s, err)) rc = -1;
+        if (!rc && !had_lock && s.lock >= 0) {
+            for (size_t i = 0; i < count; ++i) free(names[i]);
+            free(names);
+            names = NULL; count = 0;
+            rc = store_names(&s, &names, &count, NULL, err);
+        }
+        if (!rc && command == CMD_PRUNE && s.lock >= 0) store_sweep_tmp(&s);
     }
-
-    /* Finish selection before waiting on any name lock. A later start or
-       restart under the same name must never become part of this batch. */
-    for (size_t i = 0; i < count; ++i) {
+    for (size_t i = 0; !rc && i < count; ++i) {
         Record record;
         Error detail = {0};
         int loaded = store_load(&s, names[i], &record, &detail);
         if (loaded == 1) continue;
-        int eligible = -1;
-        if (!loaded) {
-            if (command == CMD_PRUNE) eligible = can_prune(&record, &detail);
-            else if (record.launch == PENDING) unsafe_status(names[i], UNKNOWN, &detail);
-            else eligible = !record.exited;
-        }
-        if (eligible < 0) {
+        if (loaded < 0) {
             report_error(names[i], &detail);
             failed = true;
-        } else if (eligible) {
-            targets[selected++] = (RunTarget){names[i], record.identity,
-                                              record.meta_device, record.meta_inode};
+            continue;
+        }
+        if (command == CMD_STOP) {
+            if (stop_locked(&s, names[i], &record, &detail)) {
+                report_error(names[i], &detail);
+                failed = true;
+            }
+        } else {
+            Status state = task_status(&record, NULL, &detail);
+            if (state == EXITED) {
+                if (store_remove(&s, names[i], &detail)) {
+                    report_error(names[i], &detail);
+                    failed = true;
+                } else {
+                    printf("Removed %s\n", names[i]);
+                    removed++;
+                }
+            } else if (state != RUNNING) {
+                if (!detail.text[0]) fail(&detail, "%s", status_name(state));
+                report_error(names[i], &detail);
+                failed = true;
+            }
         }
         record_free(&record);
     }
-    if (selected && !dry_run) {
-        rc = store_open_locks(&s, err);
-        if (rc) goto done;
-        bgx_test_point(command == CMD_STOP ? "stop_all_enumerated" : "prune_candidate");
-    }
-    for (size_t i = 0; i < selected; ++i) {
-        const char *name = targets[i].name;
-        Error detail = {0};
-        int result = dry_run ? 1 : apply_target(&s, command, &targets[i], &detail);
-        if (result < 0) {
-            report_error(name, &detail);
-            failed = true;
-        } else if (result == 1) {
-            printf(dry_run ? "Would remove %s\n" : "Removed %s\n", name);
-            removed++;
-        }
-    }
-done:
-    free(targets);
     for (size_t i = 0; i < count; ++i) free(names[i]);
     free(names);
     store_close(&s);
     if (rc) return -1;
     if (command == CMD_STOP) return failed ? fail(err, "some runs could not be stopped") : 0;
-    printf(dry_run ? "Would remove %zu task(s).\n" : "Removed %zu task(s).\n", removed);
+    printf("Removed %zu task(s).\n", removed);
     if (fflush(stdout)) return syserr(err, "write output");
     return failed ? fail(err, "some tasks could not be pruned") : 0;
 }
 
 static int list_instances(bool running_only, Error *err) {
     Store s;
-    int opened = store_open(&s, false, err);
+    int opened = store_open(&s, STORE_READ, err);
     if (opened < 0) return -1;
     printf("%-24s %-9s %-8s %-8s %-14s %s\n", "NAME", "STATUS", "PID", "PGID", "UPTIME", "COMMAND");
     if (opened == 1) return fflush(stdout) ? syserr(err, "write output") : 0;
-    char **names = NULL;
+    SnapshotEntry *entries = NULL;
     size_t count = 0;
-    int rc = store_names(&s, &names, &count, report_error, err);
-    bool incomplete = rc == 1;
-    if (incomplete) rc = 0;
+    bool incomplete = false;
+    int rc = load_snapshot(&s, report_error, &entries, &count, &incomplete, err);
+    store_close(&s); /* Release shared lock before inspecting processes. */
     for (size_t i = 0; !rc && i < count; ++i) {
-        Record task;
-        Error load_error = {0};
-        int loaded = store_load(&s, names[i], &task, &load_error);
-        if (loaded == 1) continue; /* Concurrent preparation/removal. */
-        if (loaded < 0) {
+        if (!entries[i].loaded) {
             if (!running_only)
-                printf("%-24s %-9s %-8s %-8s %-14s %s\n", names[i], status_name(UNKNOWN), "-", "-", "-", "-");
-            report_error(names[i], &load_error);
+                printf("%-24s %-9s %-8s %-8s %-14s %s\n", entries[i].name, status_name(UNKNOWN), "-", "-", "-", "-");
+            report_error(entries[i].name, &entries[i].load_error);
             incomplete = true;
             continue;
         }
+        Record *task = &entries[i].record;
         Error inspect_error = {0};
         bool leader_alive = false;
-        Status state = task_status(&task, &leader_alive, &inspect_error);
-        if (running_only && state != RUNNING) {
-            record_free(&task);
-            continue;
-        }
+        Status state = task_status(task, &leader_alive, &inspect_error);
+        if (running_only && state != RUNNING) continue;
         char pid[32] = "-", pgid[32] = "-", uptime[32] = "-";
         if (state == RUNNING) {
-            if (leader_alive) snprintf(pid, sizeof(pid), "%ld", (long)task.identity.pid);
-            snprintf(pgid, sizeof(pgid), "%ld", (long)task.identity.pgid);
-            format_uptime(task.started, uptime);
+            if (leader_alive) snprintf(pid, sizeof(pid), "%ld", (long)task->identity.pid);
+            snprintf(pgid, sizeof(pgid), "%ld", (long)task->identity.pgid);
+            format_uptime(task->started, uptime);
         }
-        printf("%-24s %-9s %-8s %-8s %-14s ", names[i], status_name(state), pid, pgid, uptime);
-        for (size_t j = 0; j < task.argc; ++j) {
+        printf("%-24s %-9s %-8s %-8s %-14s ", entries[i].name, status_name(state), pid, pgid, uptime);
+        for (size_t j = 0; j < task->argc; ++j) {
             if (j) fputc(' ', stdout);
-            print_arg(stdout, task.argv[j]);
+            print_arg(stdout, task->argv[j]);
         }
         fputc('\n', stdout);
-        record_free(&task);
     }
-    for (size_t i = 0; i < count; ++i) free(names[i]);
-    free(names);
-    store_close(&s);
+    free_snapshot(entries, count);
     if (fflush(stdout) && !rc) rc = syserr(err, "write output");
     if (!rc && incomplete) rc = fail(err, "some instance records could not be read");
     return rc;
@@ -895,7 +844,7 @@ int main(int argc, char **argv) {
     case CMD_RENAME: rc = rename_instance(args.name, args.new_name, &err); break;
     case CMD_START: case CMD_RESTART: case CMD_REMOVE:
         return mutate_instances(&args);
-    default: return 2; /* Help and invalid commands are handled before execution. */
+    default: return 2;
     }
     if (rc) report_error(args.name, &err);
     return rc ? 1 : 0;

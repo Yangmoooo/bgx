@@ -14,15 +14,30 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `restart` accepts multiple task names and prints each successful restart.
 - `list` shows both PID and PGID. PID becomes `-` when the group leader exits.
+- **Existing state must be cleared before upgrading.** Schema 5 is incompatible
+  with earlier formats. Stop runs with the old version, save any logs you need,
+  and delete the old state directory (or switch to a fresh `BGX_STATE_HOME`);
+  there is no automatic migration.
 
 ### Fixed
 
-- `log --clear` preserves logs for tasks with `stale` or `unknown` status.
-- Invalid task directory names no longer hide other tasks from `list` or shell completion.
-- Missing task names no longer create state or lock files during stop or removal.
-- `stop --all` and `prune` skip runs replaced during batch processing.
-- Check the process group's session before stopping it and handle reused PIDs.
-- Clean up remaining workers when a launch fails after the leader exits.
+- macOS clock adjustments and sleep/wake no longer mark running tasks as exited.
+- Concurrent `start`, `restart`, `stop`, `prune`, `rename`, and `list` commands
+  no longer fail with spurious metadata or lock errors.
+- Commands that exit or crash immediately after starting are recorded cleanly as
+  exited instead of `unknown`.
+- `log` exits cleanly when piped to a command that closes early (for example
+  `head`).
+- `log --clear` refuses to truncate logs for `stale` or `unknown` tasks.
+- Failed starts no longer leave incomplete task directories behind, and `prune`
+  cleans up leftover temporary directories from interrupted launches.
+- Invalid task directory names no longer hide valid tasks from `list` or shell
+  completion, and are named when they abort `stop --all` or `prune`.
+- Missing task names no longer create state or lock files during `stop`,
+  `remove`, or `rename`.
+- Verify process-group session identity before stopping and handle reused PIDs
+  more reliably.
+- Include the project `LICENSE` file in release archives.
 
 ## [0.5.1] - 2026-11-13
 

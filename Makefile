@@ -46,18 +46,13 @@ endif
 FORCE:
 
 test: build
-	$(MAKE) BUILD=$(BUILD)/fault TESTING=1 build
-	BGX_BIN=$(abspath $(BUILD)/bgx) BGX_FAULT_BIN=$(abspath $(BUILD)/fault/bgx) $(PYTHON) -m unittest discover -s tests -v
-
-ifeq ($(TESTING),1)
-CPPFLAGS += -DBGX_TESTING -DBGX_LAUNCH_TIMEOUT_MS=500 -DBGX_CLEANUP_TIMEOUT_MS=300
-SOURCES += tests/faults.c
-endif
+	BGX_BIN=$(abspath $(BUILD)/bgx) $(PYTHON) -m unittest discover -s tests -v
 
 sanitize:
 	$(MAKE) MODE=debug CC="$(SANITIZER_CC)" BUILD=build/sanitize TARGET_OS=$(shell uname -s | tr A-Z a-z) TARGET_ARCH=$(shell uname -m) CFLAGS='-O1 -g -std=c17 -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-omit-frame-pointer' LDFLAGS='-fsanitize=address,undefined' test
 
 check: test sanitize
+
 
 release:
 	bash scripts/package.sh "$(TAG)"

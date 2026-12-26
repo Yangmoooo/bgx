@@ -14,15 +14,15 @@
 
 /* Lowercase filename plus an uppercase-position bitmap: Web -> web.1.
    No two names differ only by filename case, even on case-insensitive volumes.
-   The longest key is 161 bytes, leaving room for the lock suffix. */
+   The longest key is 161 bytes. */
 #define NAME_KEY_SIZE (128 + 1 + 32 + 1)
 static const char hex_digits[] = "0123456789abcdef";
 
-const char *launch_state_name(LaunchState state) {
+const char *record_state_name(RecordState state) {
     switch (state) {
-    case PENDING: return "pending";
-    case STARTED: return "started";
-    case FAILED: return "failed";
+    case REC_STARTED: return "started";
+    case REC_EXITED: return "exited";
+    case REC_FAILED: return "failed";
     }
     return "invalid";
 }
@@ -115,8 +115,37 @@ static int open_instance(Store *s, const char *name, bool create, Error *err) {
     return open_dir(s->instances, key, create, err);
 }
 
-int store_open(Store *s, bool create, Error *err) {
-    *s = (Store){.root = -1, .instances = -1, .locks = -1};
+static int acquire_state_lock(Store *s, int flock_op, bool create, Error *err) {
+    int flags = O_NOFOLLOW | O_CLOEXEC;
+    if (create) flags |= O_RDWR | O_CREAT;
+    else flags |= flock_op == LOCK_SH ? O_RDONLY : O_RDWR;
+    int fd = openat(s->root, "state.lock", flags, 0600);
+    if (fd < 0) {
+        if (!create && errno == ENOENT) return 1;
+        return syserr(err, "open state lock");
+    }
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+        close(fd);
+        return fail(err, "invalid state lock file");
+    }
+    if (create && fchmod(fd, 0600)) {
+        close(fd);
+        return syserr(err, "secure state lock");
+    }
+    int rc;
+    do { rc = flock(fd, flock_op); } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+        close(fd);
+        return syserr(err, "lock state");
+    }
+    s->lock = fd;
+    return 0;
+}
+
+int store_open(Store *s, StoreMode mode, Error *err) {
+    *s = (Store){.root = -1, .instances = -1, .lock = -1};
+    bool create = mode == STORE_CREATE;
     const char *base = getenv("BGX_STATE_HOME");
     if (base && *base) s->path = strdup(base);
     else {
@@ -165,77 +194,43 @@ int store_open(Store *s, bool create, Error *err) {
         store_close(s);
         return absent && !create ? 1 : -1;
     }
-    if (create) {
-        s->locks = open_dir(s->root, "locks", true, err);
-        if (s->locks < 0) { store_close(s); return -1; }
+    int lock_op = mode == STORE_READ ? LOCK_SH : LOCK_EX;
+    if (acquire_state_lock(s, lock_op, create, err) < 0) {
+        store_close(s);
+        return -1;
     }
     return 0;
 }
 
-/* Mutating commands that opened an existing store without create=true need the
-   lock directory before they can coordinate names. */
-int store_open_locks(Store *s, Error *err) {
-    if (s->locks >= 0) return 0;
+int store_ensure_write_lock(Store *s, Error *err) {
+    if (s->lock >= 0) return 0;
     if (s->root < 0) return fail(err, "state directory is not open");
-    s->locks = open_dir(s->root, "locks", true, err);
-    return s->locks < 0 ? -1 : 0;
+    return acquire_state_lock(s, LOCK_EX, true, err) < 0 ? -1 : 0;
+}
+
+void store_unlock(Store *s) {
+    if (s->lock >= 0) {
+        close(s->lock);
+        s->lock = -1;
+    }
 }
 
 void store_close(Store *s) {
-    if (s->root >= 0) close(s->root);
+    store_unlock(s);
     if (s->instances >= 0) close(s->instances);
-    if (s->locks >= 0) close(s->locks);
+    if (s->root >= 0) close(s->root);
     free(s->path);
-    *s = (Store){.root = -1, .instances = -1, .locks = -1};
+    *s = (Store){.root = -1, .instances = -1, .lock = -1};
 }
 
-static int lock_name(Store *s, const char *name, bool create, Error *err) {
-    char key[NAME_KEY_SIZE], file[NAME_KEY_SIZE + 5];
-    if (name_key(name, key, err)) return -1;
-    snprintf(file, sizeof(file), "%s.lock", key);
-    int flags = O_RDWR | O_NOFOLLOW | O_CLOEXEC;
-    if (create) flags |= O_CREAT;
-    int fd = openat(s->locks, file, flags, 0600);
-    if (fd < 0) return syserr(err, "open name lock");
-    struct stat st;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1) {
-        close(fd);
-        return fail(err, "invalid lock file");
-    }
-    if (create && fchmod(fd, 0600)) { close(fd); return syserr(err, "secure lock"); }
-    int rc;
-    do { rc = flock(fd, LOCK_EX); } while (rc < 0 && errno == EINTR);
-    if (rc < 0) { close(fd); return syserr(err, "lock name"); }
-    return fd;
-}
-
-int store_lock(Store *s, const char *name, Error *err) {
-    return lock_name(s, name, true, err);
-}
-
-int store_lock_existing(Store *s, const char *name, int *lock, Error *err) {
-    /* A concurrent start or restart may hold the lock before its directory
-       exists. Wait on that lock, but only create one for an existing entry. */
-    int exists = store_exists(s, name, err);
-    if (exists < 0) return -1;
-    if (s->locks < 0) {
-        s->locks = open_dir(s->root, "locks", exists, err);
-        if (s->locks < 0) return !exists && errno == ENOENT ? 1 : -1;
-    }
-    *lock = lock_name(s, name, exists, err);
-    if (*lock < 0) return !exists && errno == ENOENT ? 1 : -1;
-    return 0;
-}
-
-static int regular_file(int dir, const char *name, int flags, struct stat *info, Error *err) {
+static int regular_file(int dir, const char *name, int flags, Error *err) {
     int fd = openat(dir, name, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
     if (fd < 0) return syserr(err, name);
     struct stat st;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1) {
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
         close(fd);
         return fail(err, "%s must be a private regular file", name);
     }
-    if (info) *info = st;
     return fd;
 }
 
@@ -266,8 +261,15 @@ static int pid_field(const cJSON *obj, const char *key, pid_t *out) {
     return 0;
 }
 
-/* A record may only reference logs this store created: a basename with an
-   unambiguous numeric serial. This also rejects path traversal. */
+static bool valid_run_id(const char *id) {
+    if (!id || strlen(id) != BGX_RUN_ID_SIZE - 1) return false;
+    for (size_t i = 0; i < BGX_RUN_ID_SIZE - 1; ++i) {
+        char c = id[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
 static bool decode_identity(const cJSON *id, bool *has, Identity *out) {
     const char *const identity_keys[] = {"kind", "pid", "process_group", "start_marker", "boot_id", NULL};
     *has = false;
@@ -276,7 +278,7 @@ static bool decode_identity(const cJSON *id, bool *has, Identity *out) {
     const char *birth = string_field(id, "start_marker");
     const char *boot = string_field(id, "boot_id");
     if (!only_keys(id, identity_keys) || !kind || strcmp(kind, "unix") ||
-        !birth || !*birth || strlen(birth) >= sizeof(out->birth) ||
+        !birth || strlen(birth) >= sizeof(out->birth) ||
         !boot || !*boot || strlen(boot) >= sizeof(out->boot) ||
         pid_field(id, "pid", &out->pid) || pid_field(id, "process_group", &out->pgid) ||
         out->pid != out->pgid) return false;
@@ -326,32 +328,39 @@ static int reject_nul(const char *data, size_t length, Error *err) {
     return 0;
 }
 
-/* Decode the only durable record for this run. */
 static int decode_record_fields(const cJSON *json, const char *name, Record *r, Error *err) {
-    const char *const keys[] = {"schema_version", "argv", "cwd", "started_at", "exited",
-                                "process_identity", "launch", "error", NULL};
+    const char *const keys[] = {"schema_version", "run_id", "argv", "cwd", "started_at",
+                                "state", "process_identity", "error", NULL};
     int rc = -1;
     const cJSON *schema = cJSON_GetObjectItemCaseSensitive(json, "schema_version");
+    if (cJSON_IsObject(json) && cJSON_IsNumber(schema) && schema->valuedouble != BGX_SCHEMA) {
+        if (schema->valuedouble >= 1 && schema->valuedouble < BGX_SCHEMA) {
+            int version = (int)schema->valuedouble;
+            if ((double)version == schema->valuedouble) {
+                return fail(err, "unsupported schema version %d (expected %d); stop old tasks and clear the state directory",
+                            version, BGX_SCHEMA);
+            }
+        }
+        return fail(err, "invalid, unsupported or incomplete record");
+    }
+    const char *run_id = string_field(json, "run_id");
     const char *cwd = string_field(json, "cwd");
     const char *started = string_field(json, "started_at");
-    const char *launch = string_field(json, "launch");
+    const char *state = string_field(json, "state");
     const char *error = string_field(json, "error");
     const cJSON *args = cJSON_GetObjectItemCaseSensitive(json, "argv");
-    const cJSON *exited = cJSON_GetObjectItemCaseSensitive(json, "exited");
     if (!only_keys(json, keys) || !cJSON_IsNumber(schema) || schema->valuedouble != BGX_SCHEMA ||
-        !cwd || cwd[0] != '/' ||
-        !started || parse_time(started, &r->started) || !launch ||
-        !cJSON_IsBool(exited) || !error || strlen(error) >= sizeof(r->error)) goto invalid;
-    if (!strcmp(launch, "pending")) r->launch = PENDING;
-    else if (!strcmp(launch, "started")) r->launch = STARTED;
-    else if (!strcmp(launch, "failed")) r->launch = FAILED;
+        !valid_run_id(run_id) || !cwd || cwd[0] != '/' ||
+        !started || parse_time(started, &r->started) || !state ||
+        !error || strlen(error) >= sizeof(r->error)) goto invalid;
+    if (!strcmp(state, "started")) r->state = REC_STARTED;
+    else if (!strcmp(state, "exited")) r->state = REC_EXITED;
+    else if (!strcmp(state, "failed")) r->state = REC_FAILED;
     else goto invalid;
-    r->exited = cJSON_IsTrue(exited);
     if (!decode_identity(cJSON_GetObjectItemCaseSensitive(json, "process_identity"), &r->has_identity, &r->identity))
         goto invalid;
-    if ((r->launch == STARTED && !r->has_identity) ||
-        (r->launch == PENDING && r->exited) ||
-        (r->launch == FAILED && (!r->exited || !*error))) goto invalid;
+    if ((r->state == REC_STARTED && !r->has_identity) ||
+        (r->state == REC_FAILED && (!*error || r->has_identity))) goto invalid;
     switch (decode_argv(args, &r->argv, &r->argc)) {
     case 0: break;
     case 1: goto invalid;
@@ -360,6 +369,7 @@ static int decode_record_fields(const cJSON *json, const char *name, Record *r, 
     r->name = strdup(name);
     r->cwd = strdup(cwd);
     if (!r->name || !r->cwd) goto oom;
+    memcpy(r->run_id, run_id, BGX_RUN_ID_SIZE);
     strcpy(r->error, error);
     rc = 0;
     goto done;
@@ -406,14 +416,14 @@ static bool add_identity(cJSON *obj, bool has_identity, const Identity *identity
 
 static cJSON *encode_record(const Record *r) {
     char started[32];
-    if (format_time(r->started, started)) return NULL;
+    if (!valid_run_id(r->run_id) || format_time(r->started, started)) return NULL;
     cJSON *obj = cJSON_CreateObject();
     if (!obj) return NULL;
     if (!cJSON_AddNumberToObject(obj, "schema_version", BGX_SCHEMA) ||
+        !cJSON_AddStringToObject(obj, "run_id", r->run_id) ||
         !cJSON_AddStringToObject(obj, "cwd", r->cwd) ||
         !cJSON_AddStringToObject(obj, "started_at", started) ||
-        !cJSON_AddBoolToObject(obj, "exited", r->exited) ||
-        !cJSON_AddStringToObject(obj, "launch", launch_state_name(r->launch)) ||
+        !cJSON_AddStringToObject(obj, "state", record_state_name(r->state)) ||
         !cJSON_AddStringToObject(obj, "error", r->error)) goto error;
     cJSON *args = encode_argv((const char *const *)r->argv, r->argc);
     if (!args || !cJSON_AddItemToObject(obj, "argv", args)) { cJSON_Delete(args); goto error; }
@@ -424,40 +434,36 @@ error:
     return NULL;
 }
 
+static char *serialize_record(const Record *record, size_t *length, Error *err) {
+    cJSON *obj = encode_record(record);
+    if (!obj) { fail(err, "encode record: out of memory"); return NULL; }
+    char *json = cJSON_Print(obj);
+    cJSON_Delete(obj);
+    if (!json) { fail(err, "encode record: out of memory"); return NULL; }
+    *length = strlen(json);
+    /* The reader counts the trailing newline in the file size. */
+    if (*length >= BGX_MAX_META) {
+        free(json);
+        fail(err, "record exceeds size limit");
+        return NULL;
+    }
+    return json;
+}
+
 static int load_record(int dir, const char *name, Record *out, Error *err) {
     memset(out, 0, sizeof(*out));
-    struct stat st = {0};
-    int fd = regular_file(dir, "meta.json", O_RDONLY, &st, err);
+    int fd = regular_file(dir, "meta.json", O_RDONLY, err);
     if (fd < 0) return errno == ENOENT ? 1 : -1;
     char *data = NULL;
     size_t length = 0;
     int rc = read_all(fd, BGX_MAX_META, &data, &length, err);
     close(fd);
     if (!rc) rc = decode_record(data, length, name, out, err);
-    if (!rc) {
-        out->meta_device = st.st_dev;
-        out->meta_inode = st.st_ino;
-    }
     free(data);
     return rc;
 }
 
-/* The atomic rename publishes one complete record. Once STARTED is published,
-   callers must not roll it back or kill the child on a later sync error. */
-static int write_record_file(Store *s, const char *name, cJSON *obj, bool started,
-                             bool *published, Error *err) {
-    if (published) *published = false;
-    int dir = open_instance(s, name, true, err);
-    if (dir < 0) return -1;
-    char *json = cJSON_Print(obj);
-    if (!json) { close(dir); return fail(err, "encode record: out of memory"); }
-    size_t length = strlen(json);
-    /* The reader counts the trailing newline in the file size. */
-    if (length >= BGX_MAX_META) {
-        free(json);
-        close(dir);
-        return fail(err, "record exceeds size limit");
-    }
+static int write_record_atomic(int dir, const char *json, size_t length, Error *err) {
     char temp[80];
     int fd = -1;
     for (unsigned i = 0; i < 100; ++i) {
@@ -465,36 +471,25 @@ static int write_record_file(Store *s, const char *name, cJSON *obj, bool starte
         fd = openat(dir, temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd >= 0 || errno != EEXIST) break;
     }
-    if (fd < 0) { free(json); close(dir); return syserr(err, "create temporary record"); }
+    if (fd < 0) return syserr(err, "create temporary record");
     int rc = fchmod(fd, 0600) ? syserr(err, "secure record") : 0;
     if (!rc) rc = write_all(fd, json, length, err);
     if (!rc) rc = write_all(fd, "\n", 1, err);
-    if (!rc && fsync(fd)) rc = syserr(err, "sync record");
     if (close(fd) && !rc) rc = syserr(err, "close record");
-    if (!rc) {
-        if (renameat(dir, temp, dir, "meta.json")) rc = syserr(err, "replace record");
-        else if (published) *published = true;
-    }
-    if (!rc && started) bgx_test_point("meta_renamed");
-    if (!rc && started && bgx_test_fault("commit_sync_dir"))
-        rc = fail(err, "injected instance directory sync failure");
-    if (!rc && fsync(dir)) rc = syserr(err, "sync instance directory");
-    if (!rc && started && bgx_test_fault("commit_sync_registry"))
-        rc = fail(err, "injected registry sync failure");
-    if (!rc && fsync(s->instances)) rc = syserr(err, "sync registry directory");
-    unlinkat(dir, temp, 0);
-    close(dir);
-    free(json);
+    if (!rc && renameat(dir, temp, dir, "meta.json")) rc = syserr(err, "replace record");
+    if (rc) unlinkat(dir, temp, 0);
     return rc;
 }
 
-int store_save(Store *s, const Record *record, bool *published, Error *err) {
-    if (published) *published = false;
-    cJSON *obj = encode_record(record);
-    if (!obj) return fail(err, "encode record: out of memory");
-    int rc = write_record_file(s, record->name, obj, record->launch == STARTED && !record->exited,
-                               published, err);
-    cJSON_Delete(obj);
+int store_save(Store *s, const Record *record, Error *err) {
+    size_t length = 0;
+    char *json = serialize_record(record, &length, err);
+    if (!json) return -1;
+    int dir = open_instance(s, record->name, true, err);
+    if (dir < 0) { free(json); return -1; }
+    int rc = write_record_atomic(dir, json, length, err);
+    close(dir);
+    free(json);
     return rc;
 }
 
@@ -504,7 +499,6 @@ int store_load(Store *s, const char *name, Record *record, Error *err) {
     if (dir < 0) return errno == ENOENT ? 1 : -1;
     int rc = load_record(dir, name, record, err);
     close(dir);
-    /* An incomplete directory is occupied, not permission to overwrite evidence. */
     if (rc == 1) return fail(err, "incomplete record; inspect or remove it with --force");
     return rc;
 }
@@ -515,19 +509,6 @@ int store_exists(Store *s, const char *name, Error *err) {
     struct stat st;
     if (!fstatat(s->instances, key, &st, AT_SYMLINK_NOFOLLOW)) return 1;
     return errno == ENOENT ? 0 : syserr(err, "inspect name");
-}
-
-int store_create_log(Store *s, const char *name, Error *err) {
-    int dir = open_instance(s, name, true, err);
-    if (dir < 0) return -1;
-    int fd = regular_file(dir, BGX_LOG_FILE, O_CREAT | O_EXCL | O_WRONLY | O_APPEND, NULL, err);
-    if (fd >= 0 && fchmod(fd, 0600)) {
-        syserr(err, "secure log");
-        close(fd);
-        fd = -1;
-    }
-    close(dir);
-    return fd;
 }
 
 /* dirfd traversal never follows links, even for force cleanup of damaged data. */
@@ -559,12 +540,70 @@ static int remove_entry(int parent, const char *name, unsigned depth, Error *err
     return rc;
 }
 
+int store_prepare_tmp(Store *s, char tmp[80], Error *err) {
+    int created = -1;
+    for (unsigned i = 0; i < 100; ++i) {
+        snprintf(tmp, 80, ".tmp-%ld-%u", (long)getpid(), i);
+        created = mkdirat(s->instances, tmp, 0700);
+        if (!created || errno != EEXIST) break;
+    }
+    if (created < 0) return syserr(err, "create temporary instance directory");
+    int dir = open_dir(s->instances, tmp, true, err);
+    if (dir < 0) { store_discard_tmp(s, tmp); return -1; }
+    int logfd = regular_file(dir, BGX_LOG_FILE, O_CREAT | O_EXCL | O_WRONLY | O_APPEND, err);
+    if (logfd >= 0 && fchmod(logfd, 0600)) {
+        syserr(err, "secure log");
+        close(logfd);
+        logfd = -1;
+    }
+    close(dir);
+    if (logfd < 0) store_discard_tmp(s, tmp);
+    return logfd;
+}
+
+int store_publish_tmp(Store *s, const char *tmp, const Record *record, Error *err) {
+    char key[NAME_KEY_SIZE];
+    if (name_key(record->name, key, err)) { store_discard_tmp(s, tmp); return -1; }
+    size_t length = 0;
+    char *json = serialize_record(record, &length, err);
+    if (!json) { store_discard_tmp(s, tmp); return -1; }
+    int dir = open_dir(s->instances, tmp, false, err);
+    int rc = dir < 0 ? -1 : 0;
+    if (!rc) rc = write_record_atomic(dir, json, length, err);
+    if (dir >= 0) close(dir);
+    free(json);
+    if (!rc && renameat(s->instances, tmp, s->instances, key))
+        rc = syserr(err, "publish instance directory");
+    if (rc) store_discard_tmp(s, tmp);
+    return rc;
+}
+
+void store_discard_tmp(Store *s, const char *tmp) {
+    if (!tmp || !*tmp) return;
+    Error ignored = {0};
+    (void)remove_entry(s->instances, tmp, 0, &ignored);
+}
+
+void store_sweep_tmp(Store *s) {
+    int fd = dup(s->instances);
+    if (fd < 0) return;
+    DIR *dir = fdopendir(fd);
+    if (!dir) { close(fd); return; }
+    rewinddir(dir);
+    for (;;) {
+        struct dirent *ent = readdir(dir);
+        if (!ent) break;
+        if (strncmp(ent->d_name, ".tmp-", 5)) continue;
+        Error ignored = {0};
+        (void)remove_entry(s->instances, ent->d_name, 0, &ignored);
+    }
+    closedir(dir);
+}
+
 int store_remove(Store *s, const char *name, Error *err) {
     char key[NAME_KEY_SIZE];
     if (name_key(name, key, err)) return -1;
-    if (remove_entry(s->instances, key, 0, err)) return -1;
-    if (fsync(s->instances)) return syserr(err, "sync registry directory");
-    return 0;
+    return remove_entry(s->instances, key, 0, err);
 }
 
 int store_rename(Store *s, const char *name, const char *new_name, Error *err) {
@@ -573,11 +612,7 @@ int store_rename(Store *s, const char *name, const char *new_name, Error *err) {
     int exists = store_exists(s, new_name, err);
     if (exists < 0) return -1;
     if (exists) return fail(err, "name already exists: %s", new_name);
-    bgx_test_point("before_rename");
     if (renameat(s->instances, source, s->instances, target)) return syserr(err, "rename instance");
-    bgx_test_point("after_rename");
-    if (bgx_test_fault("rename_sync") || fsync(s->instances))
-        return fail(err, "renamed to %s, but syncing the state directory failed; use the new name", new_name);
     return 0;
 }
 
@@ -585,13 +620,12 @@ int store_log(Store *s, const char *name, bool writable, Record *record, Error *
     memset(record, 0, sizeof(*record));
     int dir = open_instance(s, name, false, err);
     if (dir < 0) return errno == ENOENT ? fail(err, "instance not found") : -1;
-    /* Pin the instance directory so the record and log come from the same run. */
     int loaded = load_record(dir, name, record, err);
     int fd = -1;
-    if (!loaded) {
-        if (!writable) bgx_test_point("log_record_loaded");
-        fd = regular_file(dir, BGX_LOG_FILE, writable ? O_WRONLY : O_RDONLY, NULL, err);
-    } else if (loaded == 1) fail(err, "incomplete record");
+    if (!loaded)
+        fd = regular_file(dir, BGX_LOG_FILE, writable ? O_WRONLY : O_RDONLY, err);
+    else if (loaded == 1)
+        fail(err, "incomplete record");
     close(dir);
     return fd;
 }
@@ -614,6 +648,7 @@ int store_names(Store *s, char ***names, size_t *count,
     if (fd < 0) return syserr(err, "duplicate registry directory");
     DIR *dir = fdopendir(fd);
     if (!dir) { close(fd); return syserr(err, "read registry"); }
+    rewinddir(dir);
     int rc = 0;
     for (;;) {
         errno = 0;
@@ -629,7 +664,13 @@ int store_names(Store *s, char ***names, size_t *count,
         char decoded[129];
         Error detail = {0};
         if (key_name(ent->d_name, decoded, &detail)) {
-            if (!report_invalid) { *err = detail; rc = -1; break; }
+            if (!report_invalid) {
+                char quoted[256];
+                format_arg(ent->d_name, quoted, sizeof(quoted));
+                fail(err, "%s: %s", quoted, detail.text);
+                rc = -1;
+                break;
+            }
             report_invalid(ent->d_name, &detail);
             rc = 1;
             continue;

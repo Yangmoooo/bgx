@@ -4,11 +4,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-
-const bool platform_process_sees_zombies = true;
 
 int platform_boot(char out[80], Error *err) {
     int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
@@ -18,7 +17,7 @@ int platform_boot(char out[80], Error *err) {
     int rc = read_all(fd, 79, &data, &length, err);
     close(fd);
     if (rc) return rc;
-    while (length && (data[length-1] == '\n' || data[length-1] == '\r')) data[--length] = 0;
+    while (length && (data[length - 1] == '\n' || data[length - 1] == '\r')) data[--length] = 0;
     if (!length) rc = fail(err, "empty boot ID");
     else memcpy(out, data, length + 1);
     free(data);
@@ -29,7 +28,8 @@ static int read_process_file(int dir, const char *name, char **data, Error *err)
     int fd = openat(dir, name, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         if (errno == ENOENT || errno == ESRCH) return 1;
-        return syserr(err, "open process information");
+        syserr(err, "open process information");
+        return -1;
     }
     size_t length = 0;
     int rc = read_all(fd, 1024 * 1024, data, &length, err);
@@ -63,19 +63,17 @@ int platform_process(pid_t pid, ProcInfo *out, Error *err) {
         if (errno == ENOENT || errno == ESRCH) return 1;
         return syserr(err, "open process directory");
     }
-    /* Keep both reads tied to this PID's directory. /proc file ownership can
-       become root for a non-dumpable or exiting task without its EUID changing. */
     char *data = NULL, *status = NULL;
     int rc = read_process_file(dir, "stat", &data, err);
     if (!rc) rc = read_process_file(dir, "status", &status, err);
     close(dir);
-    if (!rc) rc = effective_uid(status, &out->uid, err);
+    if (!rc) rc = status ? effective_uid(status, &out->uid, err) : fail(err, "missing process status");
     free(status);
-    if (rc) { free(data); return rc; }
+    if (rc || !data) { free(data); return rc ? rc : fail(err, "missing process stat"); }
     char *end = strrchr(data, ')');
     if (!end || end[1] != ' ') { free(data); return fail(err, "malformed process stat"); }
     char *save = NULL, *field = strtok_r(end + 2, " ", &save);
-    bool have_session = false, have_birth = false, have_flags = false;
+    bool have_session = false, have_birth = false;
     for (int index = 0; field; ++index, field = strtok_r(NULL, " ", &save)) {
         if (index == 0) out->zombie = field[0] == 'Z' || field[0] == 'X';
         if (index == 2 || index == 3) {
@@ -89,16 +87,6 @@ int platform_process(pid_t pid, ProcInfo *out, Error *err) {
                 have_session = true;
             }
         }
-        if (index == 6) {
-            /* /proc/PID/stat field 9 exposes task flags. PF_FORKNOEXEC (0x40)
-               is set at fork and cleared by exec (Linux include/linux/sched.h). */
-            char *tail;
-            errno = 0;
-            unsigned long flags = strtoul(field, &tail, 10);
-            if (errno || *tail) break;
-            out->execed = (flags & 0x40UL) == 0;
-            have_flags = true;
-        }
         if (index == 19) {
             size_t n = strspn(field, "0123456789");
             if (!n || field[n] || n >= sizeof(out->birth)) break;
@@ -108,13 +96,17 @@ int platform_process(pid_t pid, ProcInfo *out, Error *err) {
         }
     }
     free(data);
-    return have_session && have_birth && have_flags ? 0 : fail(err, "incomplete process stat");
+    if (!have_session || !have_birth) return fail(err, "incomplete process stat");
+    out->pid = pid;
+    return 0;
 }
 
 int platform_group_member(pid_t pgid, ProcInfo *member, Error *err) {
+    if (kill(-pgid, 0) < 0 && errno == ESRCH) return 1;
     DIR *dir = opendir("/proc");
     if (!dir) return syserr(err, "open process table");
     int rc = 1;
+    int denied_errno = 0;
     for (;;) {
         errno = 0;
         struct dirent *ent = readdir(dir);
@@ -124,7 +116,15 @@ int platform_group_member(pid_t pgid, ProcInfo *member, Error *err) {
         long pid = strtol(ent->d_name, &end, 10);
         if (*end || pid <= 1 || pid > INT_MAX) continue;
         pid_t group = getpgid((pid_t)pid);
-        if (group < 0 && errno != ESRCH) { rc = syserr(err, "inspect process group"); break; }
+        if (group < 0) {
+            if (errno == ESRCH) continue;
+            if (errno == EPERM || errno == EACCES) {
+                if (!denied_errno) denied_errno = errno;
+                continue;
+            }
+            rc = syserr(err, "inspect process group");
+            break;
+        }
         if (group != pgid) continue;
         ProcInfo info;
         int found = platform_process((pid_t)pid, &info, err);
@@ -136,5 +136,9 @@ int platform_group_member(pid_t pgid, ProcInfo *member, Error *err) {
         }
     }
     closedir(dir);
+    if (rc == 1 && denied_errno) {
+        errno = denied_errno;
+        return syserr(err, "inspect process group");
+    }
     return rc;
 }

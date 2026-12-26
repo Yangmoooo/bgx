@@ -163,14 +163,13 @@ Already-exited runs can be restarted too.
 bgx restart web worker
 ```
 
-The name stays locked throughout stop and start. Starting the new run discards
-the old record and log, just like explicit name reuse; failure does not revive
-the old process or restore its output. Confirmed launch failures retain the
-command and diagnostics, so they can be retried. An interrupted or uncertain
-launch remains `unknown` and blocks further restarts. Existing `log -f` viewers
-stay on the old log; open a new viewer to follow the restarted run. `restart`
-prints one name per successful restart and rejects duplicate names before
-restarting anything.
+A state lock serializes mutations across stop and start. Starting the new run
+discards the old record and log, just like explicit name reuse; failure does not
+revive the old process or restore its output. Launch failures retain the command
+and diagnostics, so they can be retried. Existing `log -f` viewers stay on the
+old log; open a new viewer to follow the restarted run. `restart` prints one
+name per successful restart and rejects duplicate names before restarting
+anything.
 
 Use `rename` to give an automatically named run a memorable name, or change an
 explicit name. Running and exited runs can be renamed. The destination must be
@@ -190,9 +189,10 @@ completed operations in effect. Syntax errors are rejected before any operation.
 `remove --force` applies to every supplied name and succeeds for missing names.
 `ls` and `rm` are aliases for `list` and `remove`.
 
-`stop --all` and `prune` select runs before waiting for any name locks. They
-recheck each selected run under its lock and skip it if it has since been
-removed, renamed, restarted, or replaced. A new run can safely reuse the name.
+A single state lock coordinates concurrent commands: read-only metadata queries
+(`list`, `info`, `log`, `prune --dry-run`) take a shared lock and release it
+before inspecting processes or streaming logs, while mutating commands take an
+exclusive lock.
 
 `stop --all` keeps records and logs and succeeds if there is nothing to stop.
 Stale, unknown, or unreadable records are reported and skipped. The command
@@ -266,19 +266,20 @@ use `bgx start worker -- env MODE=prod PROGRAM`, or supply it again when calling
 ## Behavior and limits
 
 - Successful launch confirms execution, not service readiness or eventual success.
-- A definite startup failure retains this run's diagnostics and log; `info`
-  explains the failure. Its name can be reused. There is no rollback to an older run.
-- Status is `running`, `exited`, `stale` (identity mismatch), or `unknown`.
-  Uncertain launches remain `unknown` and block name reuse. Inspect and stop any
-  remaining processes before clearing records with `remove --force`.
+- Launch failures retain the failed run's command, diagnostics, and empty log;
+  `info` explains the failure and its name can be reused. If saving the record
+  itself fails (for example, disk full or metadata too large), no record is left
+  behind. There is no rollback to an older run.
+- Status is `running`, `exited`, `stale` (identity mismatch), or `unknown`
+  (unreadable metadata or process inspection error). If `bgx` itself is
+  interrupted or killed mid-launch (for example by `SIGINT`, `SIGTERM`, or
+  `SIGKILL`), a started process may remain unrecorded; inspect and stop any
+  remaining processes before clearing damaged records with `remove --force`.
 - `list` shows the live group leader's process ID (PID) and the process group
   ID (PGID) that `stop` targets. They start out equal. If a wrapper exits while
   its workers keep running in the group, PID becomes `-` and PGID stays visible.
   `info` keeps the recorded IDs and shows whether a running group still has a
   live leader. bgx checks the group's session and user before sending signals.
-- An error does not always mean no process ran. If execution and its record are
-  confirmed but a later directory sync fails, bgx reports that the command
-  started; use its name to inspect or stop it.
 - `stop` refuses `stale`/`unknown` tasks. It sends TERM to the process group, waits
   up to 5 seconds, then sends KILL and waits up to 2 more. Processes that leave
   the group are outside bgx's control; commands using `sudo` may need manual stopping.
@@ -294,16 +295,14 @@ use `bgx start worker -- env MODE=prod PROGRAM`, or supply it again when calling
 - Logs grow without an automatic size limit. `bgx log NAME --clear` discards
   existing output from a running or exited task. For `stale` or `unknown` tasks,
   you can still read the log, but bgx refuses to clear it. Use `--clear` without
-  `--tail` or `--follow`. Tasks started with v0.5.1 or later keep appending to
-  the same file.
-  If a task is still running from before v0.5.1, restart it before clearing to
-  avoid gaps filled with NUL bytes.
+  `--tail` or `--follow`. Running tasks keep appending to the same file after
+  clearing.
   If a log grows back to its previous size between checks, an existing `log -f`
   can miss the first new bytes. Open a new follower after clearing to read them.
-- `prune` deletes only tasks currently assessed as `exited`, rechecking under each
-  name's lock. It preserves running, stale, unknown, and unreadable tasks; errors
-  are reported without blocking other candidates and cause a nonzero exit.
-  `--dry-run` changes nothing and does not wait on name locks.
+- `prune` deletes only tasks assessed as `exited` and sweeps any leftover
+  temporary staging directories (`.tmp-*`). It preserves running, stale, unknown,
+  and unreadable tasks; errors are reported without blocking other candidates
+  and cause a nonzero exit. `--dry-run` changes nothing.
 - No automatic restarts, reboot recovery, interactive terminals, or final exit codes.
 
 ## Data
@@ -312,24 +311,34 @@ State directory, in priority order: `BGX_STATE_HOME`, `$XDG_STATE_HOME/bgx`,
 `~/.local/state/bgx`.
 
 ```text
+state.lock        # Shared/exclusive flock coordinating concurrent commands
 instances/<encoded-name>/
-  meta.json       # This run's command, directory, process identity, and launch result
+  meta.json       # This run's command, directory, process identity, and state
   output.log      # Combined stdout and stderr
-locks/<encoded-name>.lock
 ```
 
 Names are encoded to stay distinct on case-insensitive filesystems. The directory
 is the sole source of the name; `meta.json` does not duplicate it. Records and
 logs remain until removal or explicit name reuse; `prune --dry-run` previews
-cleanup of exited runs. Lock files remain to coordinate concurrent commands.
-An existing lock file does not mean a run is active or the lock is held. Removing
-it while commands are running could let two commands acquire different locks for
-the same name, so `remove` and `prune` deliberately leave these empty files behind.
+cleanup of exited runs. `state.lock` stays in place to coordinate concurrent
+commands; its presence does not mean a run is active or the lock is held. If
+`state.lock` is absent (for example in a read-only state directory), read-only
+commands (`list`, `info`, `log`, `prune --dry-run`) fall back to unlocked reads
+without creating it. If a `bgx` process is interrupted or killed mid-launch, a
+hidden `.tmp-*` directory may remain under `instances/`; `bgx` ignores it and
+`prune` removes it automatically.
 
-**Schema 4 is incompatible with earlier formats.** Before upgrading, use the old
-version to stop tasks, verify their processes ended, delete the selected state
-directory, and recreate tasks. This discards old configurations and logs; there
-is no automatic migration or reset.
+**Upgrading to Schema 5 (incompatible with earlier formats).** Schema 5 replaces
+the per-task `locks/` directory with a single `state.lock` and simplifies
+`meta.json`. Before installing the new binary:
+
+1. Stop running tasks with the old version (`bgx stop --all`) and verify their processes exited.
+2. Copy any logs you want to keep from the state directory.
+3. Delete the old state directory (or set a fresh `BGX_STATE_HOME`).
+4. Install the new binary and start your tasks again.
+
+If you upgrade in place without clearing old records, `bgx` refuses to mutate
+them and reports an unsupported schema version instead of reinterpreting them.
 
 ## Development
 
@@ -342,7 +351,7 @@ make            # Release binary: build/bgx
 make debug      # Debug binary: build/debug/bgx
 make test       # Integration tests
 make sanitize   # ASan/UBSan checks
-make check      # Full production and fault-injection test suites
+make check      # Release and ASan/UBSan test suites
 make clean      # Remove build/ and dist/, not task data
 make TARGET_OS=linux TARGET_ARCH=arm64 BUILD=build/linux-arm64
 make release TAG=vX.Y.Z

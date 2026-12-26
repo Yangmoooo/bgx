@@ -128,6 +128,32 @@ int generate_name(const char *program, char out[30], Error *err) {
     return 0;
 }
 
+int generate_run_id(char out[BGX_RUN_ID_SIZE], Error *err) {
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return syserr(err, "open random source");
+    unsigned char raw[16];
+    size_t used = 0;
+    while (used < sizeof(raw)) {
+        ssize_t n = read(fd, raw + used, sizeof(raw) - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (n < 0) syserr(err, "read random source");
+            else fail(err, "random source ended unexpectedly");
+            close(fd);
+            return -1;
+        }
+        used += (size_t)n;
+    }
+    close(fd);
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < sizeof(raw); ++i) {
+        out[i * 2] = hex[raw[i] >> 4];
+        out[i * 2 + 1] = hex[raw[i] & 0x0f];
+    }
+    out[sizeof(raw) * 2] = 0;
+    return 0;
+}
+
 int format_time(time_t t, char out[32]) {
     struct tm tm;
     return gmtime_r(&t, &tm) && strftime(out, 32, "%Y-%m-%dT%H:%M:%SZ", &tm) ? 0 : -1;
@@ -156,6 +182,34 @@ void print_arg(FILE *out, const char *arg) {
         else fputc(*p, out);
     }
     fputc('"', out);
+}
+
+void format_arg(const char *arg, char *out, size_t size) {
+    if (!size) return;
+    bool quote = !*arg;
+    for (const unsigned char *p = (const unsigned char *)arg; *p; ++p)
+        if (*p <= 32 || *p == 127 || *p == '"' || *p == '\\' || *p == '\'') quote = true;
+    size_t used = 0;
+    if (!quote) {
+        snprintf(out, size, "%s", arg);
+        return;
+    }
+    if (size < 3) { out[0] = 0; return; }
+    out[used++] = '"';
+    for (const unsigned char *p = (const unsigned char *)arg; *p && used + 2 < size; ++p) {
+        if (*p == '"' || *p == '\\') {
+            if (used + 3 >= size) break;
+            out[used++] = '\\';
+            out[used++] = (char)*p;
+        } else if (*p < 32 || *p == 127) {
+            if (used + 7 >= size) break;
+            used += (size_t)snprintf(out + used, size - used, "\\u%04x", (unsigned)*p);
+        } else {
+            out[used++] = (char)*p;
+        }
+    }
+    out[used++] = '"';
+    out[used] = 0;
 }
 
 int64_t monotonic_ms(void) {
