@@ -2261,6 +2261,7 @@ class BgxTest(unittest.TestCase):
 
     def test_list_colors_status_only_on_tty_and_respects_no_color(self):
         import pty
+        import re
         self.start("live")
         self.start("done")
         self.cli("stop", "done")
@@ -2301,16 +2302,23 @@ class BgxTest(unittest.TestCase):
                     os.close(slave)
                 os.close(master)
 
+        def normalize_uptime(output):
+            return re.sub(rb"\b\d{2}:\d{2}:\d{2}\b", b"00:00:00", output)
+
         plain = self.cli("list").stdout
         self.assertNotIn(b"\x1b[", plain)
         colored = run_pty({"TERM": "xterm-256color"})
         self.assertIn(b"\x1b[32mrunning  \x1b[0m", colored)
         self.assertIn(b"\x1b[2mexited   \x1b[0m", colored)
         self.assertIn(b"\x1b[31mstale    \x1b[0m", colored)
+        self.assertEqual(normalize_uptime(re.sub(rb"\x1b\[[0-9;]*m", b"", colored)),
+                         normalize_uptime(plain))
         no_color = run_pty({"TERM": "xterm-256color", "NO_COLOR": "1"})
-        self.assertEqual(no_color, plain)
+        self.assertNotIn(b"\x1b[", no_color)
+        self.assertEqual(normalize_uptime(no_color), normalize_uptime(plain))
         dumb = run_pty({"TERM": "dumb"})
-        self.assertEqual(dumb, plain)
+        self.assertNotIn(b"\x1b[", dumb)
+        self.assertEqual(normalize_uptime(dumb), normalize_uptime(plain))
         self.save(stale, "stale")
         self.cli("stop", "live", "stale")
 
