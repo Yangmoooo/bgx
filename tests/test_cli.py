@@ -2601,8 +2601,15 @@ class BgxTest(unittest.TestCase):
         self.cli("start", "web", "--", "/bin/echo", "hello-log", env=env)
         record = json.loads((spaced_state / "instances/web/meta.json").read_text())
         self.groups.add(record["process_identity"]["process_group"])
-        self.cli("stop", "web", env=env)
         expected = spaced_state / "instances/web/output.log"
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if expected.exists() and expected.read_bytes() == b"hello-log\n":
+                break
+            time.sleep(0.01)
+        else:
+            self.fail(f"expected log output was never written: {expected.read_bytes()!r}")
+        self.cli("stop", "web", env=env)
         for args in [("log", "--path", "web"), ("log", "web", "-p")]:
             res = self.cli(*args, env=env)
             self.assertEqual(res.stderr, b"")
