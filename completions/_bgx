@@ -33,7 +33,7 @@ else
       -r|--replace) [[ $cmd == start || $cmd == s ]] || return 0; has_replace=1 ;;
       -C|--cwd) [[ $cmd == start || $cmd == s ]] || return 0; has_cwd=1; cwd_value=1 ;;
       --all) has_all=1 ;;
-      --tail) has_tail=1; tail_value=1 ;;
+      -n|--tail) [[ $cmd == log ]] || return 0; has_tail=1; tail_value=1 ;;
       -f|--follow) has_follow=1 ;;
       --clear) [[ $cmd == log ]] || return 0; has_clear=1 ;;
       -p|--path) [[ $cmd == log ]] || return 0; has_path=1 ;;
@@ -109,7 +109,7 @@ else
       if [[ $cur == -* ]]; then
         candidates=(-h --help)
         if ((!has_clear && !has_path)); then
-          ((has_tail)) || candidates+=(--tail)
+          ((has_tail)) || candidates+=(-n --tail)
           ((has_follow)) || candidates+=(-f --follow)
           ((has_tail || has_follow)) || candidates+=(--clear -p --path)
         fi

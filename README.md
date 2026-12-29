@@ -68,7 +68,7 @@ Completion files live in `completions/` (both in release archives and after
 | `bgx restart NAME [NAME...]` | | Rerun recorded command(s) in their recorded working directory |
 | `bgx list [--running] [--json \| -q]` | `ls` | Show status, PID, PGID, uptime, and command (`--json` or `-q`/`--quiet` for scripting) |
 | `bgx info NAME [--json]` | | Show full metadata, process IDs, diagnostics, and log path |
-| `bgx log NAME [--tail N] [-f]` | | Print all or the last `N` lines; `-f`/`--follow` streams new output |
+| `bgx log NAME [-n N] [-f]` | | Print all or the last `N` lines (`-n`/`--tail`); `-f`/`--follow` streams new output |
 | `bgx log NAME [--clear \| -p]` | | Truncate a task's log in place (`--clear`) or print its path (`-p`/`--path`) |
 | `bgx stop NAME [NAME...]` | | Stop tasks while keeping their records and logs |
 | `bgx stop --all` | | Stop all safely identifiable tasks in the state directory |

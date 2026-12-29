@@ -22,59 +22,62 @@ typedef enum {
 
 static const struct {
     const char *name;
+    const char *summary;
     const char *syntax;
     const char *description;
     const char *details;
     const char *aliases[3];
 } commands[] = {
-    [CMD_START] = {"start", "start [NAME] [-r|--replace] [-C|--cwd DIR] -- PROGRAM [ARGS...]", "Start a background command and print its name.",
+    [CMD_START] = {"start", "start [NAME] [OPTIONS] -- PROGRAM ...",
+     "start [NAME] [-r|--replace] [-C|--cwd DIR] -- PROGRAM [ARGS...]",
+     "Start a background command and print its name.",
      "Omit NAME to generate a program name plus a four-character random suffix.\n"
      "An explicit name can be reused after its previous run has exited; use -r/--replace\n"
      "to stop a running task with the same name first. Reuse discards the previous record\n"
      "and log, even if the new command fails to start.\n"
      "Use -C/--cwd DIR to run in DIR instead of the current directory.\n"
      "The command inherits the current environment. Output is logged; stdin is disabled.\n", {"s"}},
-    [CMD_RESTART] = {"restart", "restart NAME [NAME...]", "Restart recorded commands under the same names.",
+    [CMD_RESTART] = {"restart", NULL, "restart NAME [NAME...]", "Restart recorded commands under the same names.",
      "Keep the name, command, and working directory; inherit the current environment.\n"
      "Check the directory before stopping. A stop failure prevents a new launch.\n"
      "Replace the old log when starting the new run; a launch failure does not restore it.\n"
      "Print each successful name. Stale, unknown, and invalid records are refused.\n"
      "Process names in order, continuing after errors; any failure makes the command exit nonzero.\n", {NULL}},
-    [CMD_STOP] = {"stop", "stop {NAME [NAME...] | --all}", "Stop background commands and their process groups.",
+    [CMD_STOP] = {"stop", NULL, "stop {NAME [NAME...] | --all}", "Stop background commands and their process groups.",
      "Send TERM, wait up to 5 seconds, then KILL if needed. Keep records and logs.\n"
      "--all stops all safely identifiable recorded runs. Use it without names.\n"
      "Already-exited runs are harmless; stale, unknown, or unreadable records report errors.\n"
      "Process names in order, continuing after errors; any failure makes the command exit nonzero.\n", {NULL}},
-    [CMD_RENAME] = {"rename", "rename OLD NEW", "Rename a run, keeping its process and log.",
+    [CMD_RENAME] = {"rename", NULL, "rename OLD NEW", "Rename a run, keeping its process and log.",
      "The new name must be unused. The old name stops working after a successful rename.\n"
      "Running and exited runs can be renamed; stale, unknown, and invalid records are refused.\n", {NULL}},
-    [CMD_LIST] = {"list", "list [--running] [--json | -q|--quiet]", "List background commands and their status.",
+    [CMD_LIST] = {"list", "list [OPTIONS]", "list [--running] [--json | -q|--quiet]", "List background commands and their status.",
      "Show name, status, leader PID, process group ID (PGID), uptime, and command.\n"
      "A running group with an exited leader shows '-' for PID.\n"
      "--running shows only tasks confirmed to be running.\n"
      "--json outputs a JSON array; -q/--quiet prints only task names.\n", {"ls"}},
-    [CMD_INFO] = {"info", "info NAME [--json]", "Show a task's record and current status.",
-     "Show recorded process IDs, leader status, start time, uptime, directory, command, and log path.\n"
+    [CMD_INFO] = {"info", NULL, "info NAME [--json]", "Show a task's record and current status.",
+     "Show recorded process IDs, leader status, start time, uptime, directory, command, log path, and log size.\n"
      "Recorded IDs are historical metadata, not proof that a process is still running.\n"
      "Startup failures include their diagnostics. Use --json for machine-readable output.\n", {NULL}},
-    [CMD_REMOVE] = {"remove", "remove NAME [NAME...] [--force]", "Remove run records and logs.",
+    [CMD_REMOVE] = {"remove", NULL, "remove NAME [NAME...] [--force]", "Remove run records and logs.",
      "Runs must have exited. --force applies to every name and deletes data without stopping processes.\n"
      "Process names in order, continuing after errors; any failure makes the command exit nonzero.\n", {"rm"}},
-    [CMD_PRUNE] = {"prune", "prune [--dry-run]", "Remove records and logs for tasks that have exited.",
+    [CMD_PRUNE] = {"prune", NULL, "prune [--dry-run]", "Remove records and logs for tasks that have exited.",
      "Only tasks assessed as exited qualify; running tasks are skipped and no\n"
      "processes are signalled. Stale or unknown identity, unreadable records, and failed\n"
      "deletions are reported by name and make the command exit nonzero after other\n"
      "eligible tasks are removed.\n"
      "--dry-run lists what would be removed without changing files.\n", {NULL}},
-    [CMD_LOG] = {"log", "log NAME [--clear | -p|--path | [--tail N] [-f|--follow]]", "Print, follow, locate, or clear a command's log.",
-     "Print the full log by default, or the last N lines with --tail N.\n"
+    [CMD_LOG] = {"log", "log NAME [OPTIONS]", "log NAME [--clear | -p|--path | [-n|--tail N] [-f|--follow]]", "Print, follow, locate, or clear a command's log.",
+     "Print the full log by default, or the last N lines with -n/--tail N.\n"
      "N must be a nonnegative integer; 0 prints nothing.\n"
      "-f/--follow keeps printing appended output until interrupted or the output closes.\n"
      "A follow session stays with the log opened for this execution, even after the name is reused.\n"
      "-p/--path prints the log file's absolute path.\n"
-     "--clear empties the log of a running or exited task. Use it without --path, --tail, or --follow.\n", {NULL}},
-    [CMD_HELP] = {"help", "help [COMMAND]", "Show general or command-specific help.", "", {"-h", "--help"}},
-    [CMD_VERSION] = {"version", "version", "Show the bgx version.", "", {"-V", "--version"}},
+     "--clear empties the log of a running or exited task. Use it without --path, -n/--tail, or --follow.\n", {NULL}},
+    [CMD_HELP] = {"help", NULL, "help [COMMAND]", "Show general or command-specific help.", "", {"-h", "--help"}},
+    [CMD_VERSION] = {"version", NULL, "version", "Show the bgx version.", "", {"-V", "--version"}},
 };
 
 static void print_aliases(FILE *out, size_t index) {
@@ -88,14 +91,16 @@ static void print_aliases(FILE *out, size_t index) {
 static void usage(FILE *out) {
     size_t width = 0;
     for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
-        size_t length = strlen(commands[i].syntax);
+        const char *text = commands[i].summary ? commands[i].summary : commands[i].syntax;
+        size_t length = strlen(text);
         if (length > width) width = length;
     }
     fputs("bgx - Run and manage background commands\n\n"
           "Usage:\n", out);
     for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i) {
+        const char *text = commands[i].summary ? commands[i].summary : commands[i].syntax;
         if (i == CMD_LIST || i == CMD_REMOVE || i == CMD_HELP) fputc('\n', out);
-        fprintf(out, "  bgx %-*s  %s", (int)width, commands[i].syntax, commands[i].description);
+        fprintf(out, "  bgx %-*s  %s", (int)width, text, commands[i].description);
         print_aliases(out, i);
         fputc('\n', out);
     }
@@ -227,15 +232,15 @@ static int parse_arguments(int argc, char **argv, Arguments *out, Error *err) {
         if (flag) {
             if (*flag) return fail(err, "duplicate option: %s", arg);
             *flag = true;
-        } else if (command == CMD_LOG && !strcmp(arg, "--tail")) {
-            if (out->has_tail) return fail(err, "duplicate option: --tail");
-            if (++i == argc) return fail(err, "--tail requires a value");
+        } else if (command == CMD_LOG && (!strcmp(arg, "-n") || !strcmp(arg, "--tail"))) {
+            if (out->has_tail) return fail(err, "duplicate option: %s", arg);
+            if (++i == argc) return fail(err, "%s requires a value", arg);
             const char *number = argv[i];
             if (!*number || strspn(number, "0123456789") != strlen(number))
-                return fail(err, "--tail requires a nonnegative integer");
+                return fail(err, "%s requires a nonnegative integer", arg);
             errno = 0;
             out->tail_lines = strtoumax(number, NULL, 10);
-            if (errno == ERANGE) return fail(err, "--tail count is too large");
+            if (errno == ERANGE) return fail(err, "%s count is too large", arg);
             out->has_tail = true;
         } else if (arg[0] == '-') return fail(err, "unknown option: %s", arg);
         else if (!needs_name || (out->name && !multiple)) return fail(err, "unexpected argument: %s", arg);
@@ -549,11 +554,14 @@ static bool use_color(void) {
     return term && *term && strcmp(term, "dumb") != 0;
 }
 
+static const char *status_color(Status state) {
+    return state == RUNNING ? "\033[32m" : state == EXITED ? "\033[2m" : "\033[31m";
+}
+
 static void print_status_col(Status state, bool color) {
     const char *text = status_name(state);
     if (!color) { printf("%-9s", text); return; }
-    const char *code = state == RUNNING ? "\033[32m" : state == EXITED ? "\033[2m" : "\033[31m";
-    printf("%s%-9s\033[0m", code, text);
+    printf("%s%-9s\033[0m", status_color(state), text);
 }
 
 static int print_info(const Record *record, const char *log_path, Error *err) {
@@ -574,7 +582,10 @@ static int print_info(const Record *record, const char *log_path, Error *err) {
     if (!lstat(log_path, &log_st) && S_ISREG(log_st.st_mode))
         format_size(log_st.st_size, log_size);
     printf("%-14s %s\n", "Name:", record->name);
-    printf("%-14s %s\n", "Status:", status_name(state));
+    if (use_color())
+        printf("%-14s %s%s\033[0m\n", "Status:", status_color(state), status_name(state));
+    else
+        printf("%-14s %s\n", "Status:", status_name(state));
     printf("%-14s %s\n", "Launch:", record->state == REC_FAILED ? "failed" : "started");
     if ((state == STALE || state == UNKNOWN) && observation.text[0])
         printf("%-14s %s\n", "Reason:", observation.text);

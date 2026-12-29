@@ -1015,8 +1015,11 @@ class BgxTest(unittest.TestCase):
             self.assertEqual(self.cli(alias).stdout, version)
         self.assertNotIn(b"bgx start", self.cli("help", "log").stdout)
         self.assertIn(b"--tail N", self.cli("help", "log").stdout)
+        self.assertIn(b"-n|--tail N", self.cli("help", "log").stdout)
         self.assertIn(b"--follow", self.cli("help", "log").stdout)
         self.assertIn(b"--dry-run", self.cli("help", "prune").stdout)
+        self.assertIn(b"log size", self.cli("help", "info").stdout)
+        self.assertLessEqual(max(len(line) for line in general.splitlines()), 110)
         self.cli("help", "missing", expect=2)
         self.assertFalse(self.state.exists())
 
@@ -1408,13 +1411,19 @@ class BgxTest(unittest.TestCase):
                         expected += b"\n"
                     self.assertEqual(self.cli("log", "web", "--tail", str(count)).stdout, expected)
         self.assertEqual(self.cli("log", "--tail", "1", "web").stdout, b"x" * 65536)
+        self.assertEqual(self.cli("log", "-n", "1", "web").stdout, b"x" * 65536)
+        self.assertEqual(self.cli("log", "web", "-n", "0").stdout, b"")
         self.cli("log", "missing", "--tail", "0", expect=1)
 
     def test_log_tail_rejects_invalid_counts(self):
         for count in ["", "-1", "+1", "1.5", " 1", "1 ", "1x", "1_000", "9" * 100]:
             self.cli("log", "web", "--tail", count, expect=2)
-        for args in [("log", "web", "--tail"), ("log", "--tail", "1"),
-                     ("log", "web", "--tail", "1", "--tail", "2")]:
+            self.cli("log", "web", "-n", count, expect=2)
+        for args in [("log", "web", "--tail"), ("log", "web", "-n"), ("log", "--tail", "1"),
+                     ("log", "web", "--tail", "1", "--tail", "2"),
+                     ("log", "web", "-n", "1", "--tail", "2"),
+                     ("log", "web", "-n", "1", "--clear"),
+                     ("log", "web", "-n", "1", "--path")]:
             self.cli(*args, expect=2)
         self.assertFalse(self.state.exists())
 
@@ -2328,6 +2337,24 @@ class BgxTest(unittest.TestCase):
         dumb = self.run_pty("list", extra_env={"TERM": "dumb"})
         self.assertNotIn(b"\x1b[", dumb)
         self.assertEqual(normalize_uptime(dumb), normalize_uptime(plain))
+
+        # info highlights Status consistently on TTY and disables color on pipes / NO_COLOR / dumb.
+        for name, expected_ansi in [("live", b"\x1b[32mrunning\x1b[0m"),
+                                    ("done", b"\x1b[2mexited\x1b[0m"),
+                                    ("stale", b"\x1b[31mstale\x1b[0m")]:
+            info_plain = self.cli("info", name).stdout
+            self.assertNotIn(b"\x1b[", info_plain)
+            info_tty = self.run_pty("info", name, extra_env={"TERM": "xterm-256color"})
+            self.assertIn(expected_ansi, info_tty)
+            self.assertEqual(normalize_uptime(re.sub(rb"\x1b\[[0-9;]*m", b"", info_tty)),
+                             normalize_uptime(info_plain))
+            info_no_color = self.run_pty("info", name, extra_env={"TERM": "xterm-256color", "NO_COLOR": "1"})
+            self.assertNotIn(b"\x1b[", info_no_color)
+            self.assertEqual(normalize_uptime(info_no_color), normalize_uptime(info_plain))
+            info_dumb = self.run_pty("info", name, extra_env={"TERM": "dumb"})
+            self.assertNotIn(b"\x1b[", info_dumb)
+            self.assertEqual(normalize_uptime(info_dumb), normalize_uptime(info_plain))
+
         self.save(stale, "stale")
         self.cli("stop", "live", "stale")
 

@@ -5,10 +5,18 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `log -n N` as a short alias for `log --tail N`.
+
 ### Changed
 
 - `list` truncates long `COMMAND` values with `...` to fit the terminal width
   when writing to a TTY (piped output, `info`, and `--json` remain untruncated).
+- `info` highlights `Status` with ANSI colors when writing to a terminal
+  (disabled for pipes, `TERM=dumb`, or `NO_COLOR`).
+- Shortened general `bgx --help` command summaries to keep lines compact; run
+  `bgx help COMMAND` for full option syntax.
 
 ## [0.7.0] - 2026-12-27
 
