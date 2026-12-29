@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -529,6 +530,17 @@ static void format_size(off_t bytes, char out[32]) {
     snprintf(out, 32, "%.1f %s", value, units[unit]);
 }
 
+static size_t terminal_width(void) {
+    if (!isatty(STDOUT_FILENO)) return 0;
+    struct winsize ws = {0};
+    return !ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) && ws.ws_col > 0 ? (size_t)ws.ws_col : 0;
+}
+
+static size_t col_width(size_t min_width, const char *s) {
+    size_t len = strlen(s);
+    return len > min_width ? len : min_width;
+}
+
 static bool use_color(void) {
     if (!isatty(STDOUT_FILENO)) return false;
     const char *no_color = getenv("NO_COLOR");
@@ -994,6 +1006,7 @@ static int list_instances(bool running_only, bool json, bool quiet, Error *err) 
     if (!rc && !json && !quiet)
         printf("%-24s %-9s %-8s %-8s %-14s %s\n", "NAME", "STATUS", "PID", "PGID", "UPTIME", "COMMAND");
     bool color = !json && !quiet && use_color();
+    size_t term_width = !json && !quiet ? terminal_width() : 0;
     for (size_t i = 0; !rc && i < count; ++i) {
         if (!entries[i].loaded) {
             if (!running_only) {
@@ -1041,10 +1054,11 @@ static int list_instances(bool running_only, bool json, bool quiet, Error *err) 
         printf("%-24s ", entries[i].name);
         print_status_col(state, color);
         printf(" %-8s %-8s %-14s ", pid, pgid, uptime);
-        for (size_t j = 0; j < task->argc; ++j) {
-            if (j) fputc(' ', stdout);
-            print_arg(stdout, task->argv[j]);
-        }
+        size_t prefix = col_width(24, entries[i].name) + 1 + 9 + 1 +
+                        col_width(8, pid) + 1 + col_width(8, pgid) + 1 +
+                        col_width(14, uptime) + 1;
+        size_t max_cmd = term_width >= prefix + 3 ? term_width - prefix : 0;
+        print_command(stdout, (const char *const *)task->argv, task->argc, max_cmd);
         fputc('\n', stdout);
     }
     if (!rc && json) rc = print_json(array, err);

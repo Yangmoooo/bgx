@@ -55,6 +55,48 @@ class BgxTest(unittest.TestCase):
             self.assertEqual(result.returncode, expect, (args, result.stdout, result.stderr))
         return result
 
+    def run_pty(self, *args, cols=None, extra_env=None, expect=0):
+        import fcntl
+        import pty
+        import struct
+        import termios
+        master, slave = pty.openpty()
+        try:
+            if cols is not None:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, cols, 0, 0))
+            env = dict(self.env, **(extra_env or {}))
+            if extra_env is None or "NO_COLOR" not in extra_env:
+                env.pop("NO_COLOR", None)
+            proc = subprocess.Popen(
+                [str(BINARY), *args], cwd=self.cwd, env=env,
+                stdout=slave, stderr=subprocess.PIPE,
+            )
+            os.close(slave)
+            slave = -1
+            chunks = []
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if select.select([master], [], [], 0.1)[0]:
+                    try:
+                        data = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    chunks.append(data)
+                elif proc.poll() is not None:
+                    break
+            _, err = proc.communicate(timeout=5)
+            self.assertNotIn(b"AddressSanitizer", err)
+            self.assertNotIn(b"runtime error:", err)
+            if expect is not None:
+                self.assertEqual(proc.returncode, expect, (args, err))
+            return b"".join(chunks).replace(b"\r\n", b"\n")
+        finally:
+            if slave >= 0:
+                os.close(slave)
+            os.close(master)
+
     def directory(self, name="web"):
         bitmap = [0] * ((len(name) + 3) // 4)
         for i, char in enumerate(name):
@@ -2260,7 +2302,6 @@ class BgxTest(unittest.TestCase):
         self.assertEqual(fields["Log size"], "-")
 
     def test_list_colors_status_only_on_tty_and_respects_no_color(self):
-        import pty
         import re
         self.start("live")
         self.start("done")
@@ -2270,57 +2311,104 @@ class BgxTest(unittest.TestCase):
         changed["process_identity"]["start_marker"] += "-wrong"
         self.save(changed, "stale")
 
-        def run_pty(extra_env):
-            master, slave = pty.openpty()
-            try:
-                env = dict(self.env, **extra_env)
-                env.pop("NO_COLOR", None) if "NO_COLOR" not in extra_env else None
-                proc = subprocess.Popen(
-                    [str(BINARY), "list"], cwd=self.cwd, env=env,
-                    stdout=slave, stderr=subprocess.PIPE,
-                )
-                os.close(slave)
-                slave = -1
-                chunks = []
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline:
-                    if select.select([master], [], [], 0.1)[0]:
-                        try:
-                            data = os.read(master, 4096)
-                        except OSError:
-                            break
-                        if not data:
-                            break
-                        chunks.append(data)
-                    elif proc.poll() is not None:
-                        break
-                _, err = proc.communicate(timeout=5)
-                self.assertEqual(proc.returncode, 0, err)
-                return b"".join(chunks).replace(b"\r\n", b"\n")
-            finally:
-                if slave >= 0:
-                    os.close(slave)
-                os.close(master)
-
         def normalize_uptime(output):
             return re.sub(rb"\b\d{2}:\d{2}:\d{2}\b", b"00:00:00", output)
 
         plain = self.cli("list").stdout
         self.assertNotIn(b"\x1b[", plain)
-        colored = run_pty({"TERM": "xterm-256color"})
+        colored = self.run_pty("list", extra_env={"TERM": "xterm-256color"})
         self.assertIn(b"\x1b[32mrunning  \x1b[0m", colored)
         self.assertIn(b"\x1b[2mexited   \x1b[0m", colored)
         self.assertIn(b"\x1b[31mstale    \x1b[0m", colored)
         self.assertEqual(normalize_uptime(re.sub(rb"\x1b\[[0-9;]*m", b"", colored)),
                          normalize_uptime(plain))
-        no_color = run_pty({"TERM": "xterm-256color", "NO_COLOR": "1"})
+        no_color = self.run_pty("list", extra_env={"TERM": "xterm-256color", "NO_COLOR": "1"})
         self.assertNotIn(b"\x1b[", no_color)
         self.assertEqual(normalize_uptime(no_color), normalize_uptime(plain))
-        dumb = run_pty({"TERM": "dumb"})
+        dumb = self.run_pty("list", extra_env={"TERM": "dumb"})
         self.assertNotIn(b"\x1b[", dumb)
         self.assertEqual(normalize_uptime(dumb), normalize_uptime(plain))
         self.save(stale, "stale")
         self.cli("stop", "live", "stale")
+
+    def test_list_truncates_long_command_to_tty_width_only(self):
+        import re
+        long_ascii = "a" * 80
+        long_cjk = "中文测试数据示例说明文字"
+        emoji_arg = "✅✅"
+        combining_fit = "e\u0301x"
+        combining_cut = "e\u0301xxxx"
+        long_name = "n" * 33  # Prefix is 33 + 44 = 77 cols, leaving exactly 3 cols in 80-col TTY.
+        tasks = [
+            ("ascii", long_ascii),
+            ("short", "ok"),
+            ("utf8", long_cjk),
+            ("emoji", emoji_arg),
+            ("comb", combining_fit),
+            ("combcut", combining_cut),
+            (long_name, long_ascii),
+        ]
+        for name, arg in tasks:
+            self.cli("start", name, "--", "/bin/echo", arg)
+            self.track(name)
+            self.wait_exited(name)
+
+        tty_env = {"TERM": "xterm-256color", "NO_COLOR": "1"}
+
+        def list_pty(cols):
+            return self.run_pty("list", cols=cols, extra_env=tty_env).decode("utf-8")
+
+        # Piped output remains untruncated.
+        piped = self.cli("list").stdout.decode("utf-8")
+        for needle in (long_ascii, long_cjk, emoji_arg, combining_fit, combining_cut):
+            self.assertIn(needle, piped)
+        self.assertNotIn("...", piped)
+
+        # 80-col TTY: prefix is 68 cols, leaving 12 cols for COMMAND (9 + "...").
+        rows80 = {line.split()[0]: line for line in list_pty(80).splitlines()[1:]}
+        self.assertEqual(len(rows80["ascii"]), 80)
+        self.assertTrue(rows80["ascii"].endswith("/bin/echo..."))
+        self.assertTrue(rows80["short"].endswith("/bin/echo ok"))
+        self.assertNotIn("...", rows80["short"])
+        # Emoji (✅ is width 2): "/bin/echo ✅✅" is 14 cols > 12 -> truncated cleanly to 80 cols.
+        self.assertEqual(len(rows80["emoji"]), 80)
+        self.assertTrue(rows80["emoji"].endswith("/bin/echo..."))
+        # Combining accent (U+0301 is width 0): "/bin/echo e\u0301x" is 12 cols -> fits untruncated.
+        self.assertTrue(rows80["comb"].endswith(f"/bin/echo {combining_fit}"))
+        self.assertNotIn("...", rows80["comb"])
+        # 33-char name leaves exactly 3 cols -> outputs "..." instead of overflowing.
+        self.assertEqual(len(rows80[long_name]), 80)
+        self.assertTrue(rows80[long_name].endswith(" ..."))
+
+        # 82-col TTY (14 cols for COMMAND, 11 + "..."): preserves combining mark attached to 'e'.
+        rows82 = {line.split()[0]: line for line in list_pty(82).splitlines()[1:]}
+        self.assertTrue(rows82["combcut"].endswith("/bin/echo e\u0301..."))
+        self.assertTrue(rows82["emoji"].endswith(f"/bin/echo {emoji_arg}"))
+        self.assertNotIn("...", rows82["emoji"])
+
+        # 83-col TTY (15 cols for COMMAND, 12 + "..."): includes first wide CJK / Emoji char.
+        rows83 = {line.split()[0]: line for line in list_pty(83).splitlines()[1:]}
+        self.assertTrue(rows83["utf8"].endswith("/bin/echo 中..."))
+
+        # Narrow TTY keeps list --json and info completely untruncated.
+        json_out = json.loads(self.run_pty("list", "--json", cols=80, extra_env=tty_env).decode("utf-8"))
+        by_name = {item["name"]: item for item in json_out}
+        self.assertEqual(by_name["ascii"]["argv"], ["/bin/echo", long_ascii])
+        self.assertEqual(by_name["utf8"]["argv"], ["/bin/echo", long_cjk])
+        info_out = self.run_pty("info", "ascii", cols=80, extra_env=tty_env).decode("utf-8")
+        self.assertIn(long_ascii, info_out)
+
+        # Wide TTY (200 cols) does not truncate.
+        wide = list_pty(200)
+        self.assertIn(long_ascii, wide)
+        self.assertIn(long_cjk, wide)
+        self.assertNotIn("...", wide)
+
+        # Ultra-narrow TTY (50 cols, narrower than fixed columns + 3) falls back to untruncated.
+        narrow = list_pty(50)
+        self.assertIn(long_ascii, narrow)
+        self.assertEqual(re.sub(r"\s+", " ", narrow.strip()), re.sub(r"\s+", " ", piped.strip()))
+        self.cli("prune")
 
     def test_start_replace_stops_running_task_and_handles_absent_exited_and_failed(self):
         # Replace on an absent name starts normally.

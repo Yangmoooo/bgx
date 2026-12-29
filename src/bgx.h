@@ -26,6 +26,7 @@ int generate_run_id(char out[BGX_RUN_ID_SIZE], Error *err);
 int format_time(time_t t, char out[32]);
 int parse_time(const char *s, time_t *out);
 void print_arg(FILE *out, const char *arg);
+void print_command(FILE *out, const char *const *argv, size_t argc, size_t max_cols);
 void format_arg(const char *arg, char *out, size_t size);
 int64_t monotonic_ms(void);
 

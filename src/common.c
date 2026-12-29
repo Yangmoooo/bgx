@@ -3,10 +3,12 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <locale.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <wchar.h>
 
 int fail(Error *err, const char *fmt, ...) {
     va_list ap;
@@ -192,6 +194,112 @@ void print_arg(FILE *out, const char *arg) {
         fwrite(escaped, 1, escape_byte(*p, escaped), out);
     }
     fputc('"', out);
+}
+
+static size_t utf8_next(const unsigned char *p, uint32_t *cp, bool *valid) {
+    unsigned char c = p[0];
+    *valid = true;
+    if (c < 0x80) { *cp = c; return 1; }
+    if ((c & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
+        uint32_t v = ((uint32_t)(c & 0x1F) << 6) | (uint32_t)(p[1] & 0x3F);
+        if (v >= 0x80) { *cp = v; return 2; }
+    } else if ((c & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+        uint32_t v = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (uint32_t)(p[2] & 0x3F);
+        if (v >= 0x800 && !(v >= 0xD800 && v <= 0xDFFF)) { *cp = v; return 3; }
+    } else if ((c & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) {
+        uint32_t v = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) |
+                     ((uint32_t)(p[2] & 0x3F) << 6) | (uint32_t)(p[3] & 0x3F);
+        if (v >= 0x10000 && v <= 0x10FFFF) { *cp = v; return 4; }
+    }
+    *valid = false;
+    *cp = c;
+    return 1;
+}
+
+static size_t codepoint_width(uint32_t cp, bool valid) {
+    if (!valid || cp < 0x80) return 1;
+    static bool locale_ready = false;
+    if (!locale_ready) {
+        if (!setlocale(LC_CTYPE, "C.UTF-8") && !setlocale(LC_CTYPE, "UTF-8"))
+            (void)setlocale(LC_CTYPE, "");
+        locale_ready = true;
+    }
+    int w = wcwidth((wchar_t)cp);
+    return w < 0 ? 1 : (size_t)w;
+}
+
+typedef struct {
+    char *buf;
+    size_t len, cap, cols, max_cols, fit_len;
+    bool overflow, oom;
+} TruncBuf;
+
+static void trunc_push(TruncBuf *t, const char *bytes, size_t n, size_t w) {
+    if (t->overflow || t->oom) return;
+    if (t->cols + w > t->max_cols) { t->overflow = true; return; }
+    if (n > t->cap - t->len) {
+        size_t next = t->cap ? t->cap : 128;
+        while (next - t->len < n) {
+            if (next > SIZE_MAX / 2) { t->oom = true; return; }
+            next *= 2;
+        }
+        char *grown = realloc(t->buf, next);
+        if (!grown) { t->oom = true; return; }
+        t->buf = grown;
+        t->cap = next;
+    }
+    memcpy(t->buf + t->len, bytes, n);
+    t->len += n;
+    t->cols += w;
+    if (t->cols <= t->max_cols - 3) t->fit_len = t->len;
+}
+
+static void trunc_arg(TruncBuf *t, const char *arg) {
+    bool quote = needs_quoting(arg);
+    if (quote) trunc_push(t, "\"", 1, 1);
+    for (const unsigned char *p = (const unsigned char *)arg; *p && !t->overflow && !t->oom; ) {
+        if (quote && (*p == '"' || *p == '\\' || *p < 32 || *p == 127)) {
+            char escaped[7];
+            size_t len = escape_byte(*p, escaped);
+            for (size_t i = 0; i < len && !t->overflow && !t->oom; ++i)
+                trunc_push(t, escaped + i, 1, 1);
+            p++;
+        } else {
+            uint32_t cp = 0;
+            bool valid = false;
+            size_t len = utf8_next(p, &cp, &valid);
+            trunc_push(t, (const char *)p, len, codepoint_width(cp, valid));
+            p += len;
+        }
+    }
+    if (quote) trunc_push(t, "\"", 1, 1);
+}
+
+void print_command(FILE *out, const char *const *argv, size_t argc, size_t max_cols) {
+    if (max_cols < 3) {
+        for (size_t i = 0; i < argc; ++i) {
+            if (i) fputc(' ', out);
+            print_arg(out, argv[i]);
+        }
+        return;
+    }
+    TruncBuf t = {.max_cols = max_cols};
+    for (size_t i = 0; i < argc && !t.overflow && !t.oom; ++i) {
+        if (i) trunc_push(&t, " ", 1, 1);
+        trunc_arg(&t, argv[i]);
+    }
+    if (t.oom) {
+        free(t.buf);
+        print_command(out, argv, argc, 0);
+        return;
+    }
+    if (t.overflow) {
+        if (t.fit_len) fwrite(t.buf, 1, t.fit_len, out);
+        fputs("...", out);
+    } else if (t.len) {
+        fwrite(t.buf, 1, t.len, out);
+    }
+    free(t.buf);
 }
 
 void format_arg(const char *arg, char *out, size_t size) {

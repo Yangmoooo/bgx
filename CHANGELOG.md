@@ -5,6 +5,11 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `list` truncates long `COMMAND` values with `...` to fit the terminal width
+  when writing to a TTY (piped output, `info`, and `--json` remain untruncated).
+
 ## [0.7.0] - 2026-12-27
 
 ### Added
