@@ -5,6 +5,8 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-29
+
 ### Added
 
 - `log -n N` as a short alias for `log --tail N`.
