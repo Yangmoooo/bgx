@@ -1669,6 +1669,96 @@ class BgxTest(unittest.TestCase):
         child.stderr.close()
         self.followers.remove(child)
 
+    def test_readonly_commands_exit_zero_on_closed_pipe(self):
+        def run_closed_pipe(command):
+            r_fd, w_fd = os.pipe()
+            os.close(r_fd)
+            try:
+                return subprocess.run(
+                    [str(BINARY), *command], stdout=w_fd, stderr=subprocess.PIPE,
+                    cwd=self.cwd, env=self.env, timeout=10,
+                )
+            finally:
+                os.close(w_fd)
+
+        for command in [["list"], ["list", "--json"], ["prune", "--dry-run"]]:
+            with self.subTest(empty=command):
+                res = run_closed_pipe(command)
+                self.assertEqual(res.returncode, 0)
+                self.assertEqual(res.stderr, b"")
+
+        self.cli("start", "a-big", "--", "/bin/echo", "x" * 16384)
+        self.track("a-big")
+        self.cli("start", "z-small", "--", "/bin/echo", "ok")
+        self.track("z-small")
+        self.wait_exited("a-big")
+        self.wait_exited("z-small")
+        commands = [
+            ["list"], ["list", "--json"], ["list", "-q"],
+            ["info", "a-big"], ["info", "a-big", "--json"],
+            ["log", "--path", "a-big"], ["prune", "--dry-run"],
+        ]
+        for command in commands:
+            with self.subTest(command=command):
+                res = run_closed_pipe(command)
+                self.assertEqual(res.returncode, 0)
+                self.assertEqual(res.stderr, b"")
+        if os.path.exists("/dev/full"):
+            for command in commands:
+                with self.subTest(dev_full=command):
+                    with open("/dev/full", "wb") as sink:
+                        res = subprocess.run(
+                            [str(BINARY), *command], stdout=sink, stderr=subprocess.PIPE,
+                            cwd=self.cwd, env=self.env, timeout=15,
+                        )
+                    self.assertEqual(res.returncode, 1)
+                    self.assertNotEqual(res.stderr, b"")
+                    self.assertNotIn(b"AddressSanitizer", res.stderr)
+                    self.assertNotIn(b"runtime error:", res.stderr)
+
+        # A closed pipe mid-output must still report corrupt records loaded later.
+        self.cli("stop", "z-small")
+        template = self.record("z-small")
+        pad_names = []
+        for idx in range(160):
+            name = f"a-{idx:03d}-" + ("p" * 100)
+            rec = deepcopy(template)
+            rec["run_id"] = f"{idx:032x}"
+            pad_dir = self.directory(name)
+            pad_dir.mkdir(mode=0o700)
+            meta = pad_dir / "meta.json"
+            meta.write_text(json.dumps(rec))
+            meta.chmod(0o600)
+            pad_names.append(name)
+        broken_dir = self.directory("z-broken")
+        broken_dir.mkdir(mode=0o700)
+        broken_meta = broken_dir / "meta.json"
+        broken_meta.write_text("{corrupt")
+        broken_meta.chmod(0o600)
+        for command in [["list"], ["list", "--json"], ["list", "-q"], ["prune", "--dry-run"]]:
+            with self.subTest(corrupt_closed_pipe=command):
+                res = run_closed_pipe(command)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn(b"z-broken", res.stderr)
+                self.assertNotIn(b"a-000-", res.stderr)
+                self.assertNotIn(b"Broken pipe", res.stderr)
+                self.assertNotIn(b"AddressSanitizer", res.stderr)
+                self.assertNotIn(b"runtime error:", res.stderr)
+        self.cli("rm", "--force", "z-broken")
+
+        stale = self.start("z-stale")
+        stale["process_identity"]["start_marker"] += "-wrong"
+        self.save(stale, "z-stale")
+        with self.subTest(stale_closed_pipe=["prune", "--dry-run"]):
+            res = run_closed_pipe(["prune", "--dry-run"])
+            self.assertEqual(res.returncode, 1)
+            self.assertIn(b"z-stale", res.stderr)
+            self.assertNotIn(b"Broken pipe", res.stderr)
+            self.assertNotIn(b"AddressSanitizer", res.stderr)
+            self.assertNotIn(b"runtime error:", res.stderr)
+        self.cli("rm", "--force", "z-stale")
+        self.cli("rm", "a-big", "z-small", *pad_names)
+
     def test_identity_mismatch_refuses_mutation(self):
         original = self.start()
         record = deepcopy(original)

@@ -5,6 +5,12 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Read-only commands (`list`, `info`, `log --path`, `prune --dry-run`) exit
+  cleanly without `Broken pipe` errors when piped to a command that closes
+  early.
+
 ## [0.7.1] - 2026-12-29
 
 ### Added

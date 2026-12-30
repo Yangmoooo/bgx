@@ -465,6 +465,28 @@ static int clear_log(Store *s, const char *name, Error *err) {
     return rc;
 }
 
+static int check_readonly_stdout(bool *broken_pipe, Error *err) {
+    if (!ferror(stdout)) return 0;
+    int saved = errno;
+    clearerr(stdout);
+    if (saved == EPIPE) { *broken_pipe = true; return 0; }
+    errno = saved;
+    return saved ? syserr(err, "write output") : fail(err, "write output");
+}
+
+static int flush_readonly_stdout(bool *broken_pipe, Error *err) {
+    if (*broken_pipe) return 0;
+    if (ferror(stdout)) return check_readonly_stdout(broken_pipe, err);
+    if (fflush(stdout)) {
+        int saved = errno;
+        clearerr(stdout);
+        if (saved == EPIPE) { *broken_pipe = true; return 0; }
+        errno = saved;
+        return syserr(err, "write output");
+    }
+    return 0;
+}
+
 static int log_instance(const Arguments *args, Error *err) {
     Store s;
     int opened = store_open(&s, args->clear_log ? STORE_WRITE : STORE_READ, err);
@@ -484,9 +506,10 @@ static int log_instance(const Arguments *args, Error *err) {
     if (args->log_path) {
         close(fd);
         if (!path) return -1;
+        bool broken_pipe = false;
         printf("%s\n", path);
         free(path);
-        return fflush(stdout) ? syserr(err, "write output") : 0;
+        return flush_readonly_stdout(&broken_pipe, err);
     }
     const uintmax_t *tail = args->has_tail ? &args->tail_lines : NULL;
     int rc = args->follow ? follow_log(fd, tail, err) : print_log(fd, tail, err);
@@ -594,12 +617,15 @@ static int print_info(const Record *record, const char *log_path, Error *err) {
     if (state == RUNNING) printf("%-14s %s\n", "Leader:", leader_alive ? "running" : "exited");
     printf("%-14s %s\n", "Started:", started);
     printf("%-14s %s\n", "Uptime:", uptime);
+    bool broken_pipe = false;
     info_value("Directory:", record->cwd);
     info_argv("Command:", (const char *const *)record->argv, record->argc);
+    if (check_readonly_stdout(&broken_pipe, err)) return -1;
+    if (broken_pipe) return 0;
     info_value("Log:", log_path);
     printf("%-14s %s\n", "Log size:", log_size);
     if (*record->error) info_value("Error:", record->error);
-    return fflush(stdout) ? syserr(err, "write output") : 0;
+    return flush_readonly_stdout(&broken_pipe, err);
 }
 
 static bool add_json_item(cJSON *obj, const char *key, cJSON *item) {
@@ -681,10 +707,11 @@ static cJSON *build_unknown_json(const char *name, const Error *load_error) {
 static int print_json(const cJSON *root, Error *err) {
     char *text = cJSON_Print(root);
     if (!text) return fail(err, "out of memory");
-    fputs(text, stdout);
-    fputc('\n', stdout);
+    size_t len = strlen(text);
+    int rc = write_all(STDOUT_FILENO, text, len, err) || write_all(STDOUT_FILENO, "\n", 1, err)
+        ? (errno == EPIPE ? 0 : -1) : 0;
     free(text);
-    return fflush(stdout) ? syserr(err, "write output") : 0;
+    return rc;
 }
 
 static int info_instance(const char *name, bool json, Error *err) {
@@ -906,8 +933,9 @@ static int prune_dry_run(Error *err) {
     bool failed = false;
     int rc = opened == 1 ? 0 : load_snapshot(&s, false, NULL, &entries, &count, NULL, err);
     store_close(&s); /* Release shared lock before inspecting processes. */
+    bool broken_pipe = false;
     if (!rc) {
-        for (size_t i = 0; i < count; ++i) {
+        for (size_t i = 0; !rc && i < count; ++i) {
             if (!entries[i].loaded) {
                 report_error(entries[i].name, &entries[i].load_error);
                 failed = true;
@@ -916,7 +944,10 @@ static int prune_dry_run(Error *err) {
             Error detail = {0};
             Status state = task_status(&entries[i].record, NULL, &detail);
             if (state == EXITED) {
-                printf("Would remove %s\n", entries[i].name);
+                if (!broken_pipe) {
+                    printf("Would remove %s\n", entries[i].name);
+                    if (check_readonly_stdout(&broken_pipe, err)) rc = -1;
+                }
                 removed++;
             } else if (state != RUNNING) {
                 if (!detail.text[0]) fail(&detail, "%s", status_name(state));
@@ -924,8 +955,10 @@ static int prune_dry_run(Error *err) {
                 failed = true;
             }
         }
-        printf("Would remove %zu task(s).\n", removed);
-        if (fflush(stdout)) rc = syserr(err, "write output");
+        if (!rc && !broken_pipe) {
+            printf("Would remove %zu task(s).\n", removed);
+            rc = flush_readonly_stdout(&broken_pipe, err);
+        }
     }
     free_snapshot(entries, count);
     if (rc) return -1;
@@ -1000,13 +1033,15 @@ static int list_instances(bool running_only, bool json, bool quiet, Error *err) 
     int opened = store_open(&s, STORE_READ, err);
     if (opened < 0) return -1;
     if (opened == 1) {
+        bool broken_pipe = false;
         if (json) fputs("[]\n", stdout);
         else if (!quiet) printf("%-24s %-9s %-8s %-8s %-14s %s\n", "NAME", "STATUS", "PID", "PGID", "UPTIME", "COMMAND");
-        return fflush(stdout) ? syserr(err, "write output") : 0;
+        return flush_readonly_stdout(&broken_pipe, err);
     }
     SnapshotEntry *entries = NULL;
     size_t count = 0;
     bool incomplete = false;
+    bool broken_pipe = false;
     int rc = load_snapshot(&s, json, report_error, &entries, &count, &incomplete, err);
     store_close(&s); /* Release shared lock before inspecting processes. */
     cJSON *array = NULL;
@@ -1014,13 +1049,15 @@ static int list_instances(bool running_only, bool json, bool quiet, Error *err) 
         array = cJSON_CreateArray();
         if (!array) rc = fail(err, "out of memory");
     }
-    if (!rc && !json && !quiet)
+    if (!rc && !json && !quiet) {
         printf("%-24s %-9s %-8s %-8s %-14s %s\n", "NAME", "STATUS", "PID", "PGID", "UPTIME", "COMMAND");
+        if (check_readonly_stdout(&broken_pipe, err)) rc = -1;
+    }
     bool color = !json && !quiet && use_color();
     size_t term_width = !json && !quiet ? terminal_width() : 0;
     for (size_t i = 0; !rc && i < count; ++i) {
         if (!entries[i].loaded) {
-            if (!running_only) {
+            if (!running_only && !broken_pipe) {
                 if (json) {
                     cJSON *item = build_unknown_json(entries[i].name, &entries[i].load_error);
                     if (!item || !cJSON_AddItemToArray(array, item)) {
@@ -1029,16 +1066,19 @@ static int list_instances(bool running_only, bool json, bool quiet, Error *err) 
                     }
                 } else if (quiet) {
                     printf("%s\n", entries[i].name);
+                    if (check_readonly_stdout(&broken_pipe, err)) rc = -1;
                 } else {
                     printf("%-24s ", entries[i].name);
                     print_status_col(UNKNOWN, color);
                     printf(" %-8s %-8s %-14s %s\n", "-", "-", "-", "-");
+                    if (check_readonly_stdout(&broken_pipe, err)) rc = -1;
                 }
             }
             report_error(entries[i].name, &entries[i].load_error);
             incomplete = true;
             continue;
         }
+        if (broken_pipe) continue;
         Record *task = &entries[i].record;
         Error inspect_error = {0};
         bool leader_alive = false;
@@ -1054,6 +1094,7 @@ static int list_instances(bool running_only, bool json, bool quiet, Error *err) 
         }
         if (quiet) {
             printf("%s\n", entries[i].name);
+            if (check_readonly_stdout(&broken_pipe, err)) rc = -1;
             continue;
         }
         char pid[32] = "-", pgid[32] = "-", uptime[32] = "-";
@@ -1071,11 +1112,12 @@ static int list_instances(bool running_only, bool json, bool quiet, Error *err) 
         size_t max_cmd = term_width >= prefix + 3 ? term_width - prefix : 0;
         print_command(stdout, (const char *const *)task->argv, task->argc, max_cmd);
         fputc('\n', stdout);
+        if (check_readonly_stdout(&broken_pipe, err)) rc = -1;
     }
     if (!rc && json) rc = print_json(array, err);
     cJSON_Delete(array);
     free_snapshot(entries, count);
-    if (!json && fflush(stdout) && !rc) rc = syserr(err, "write output");
+    if (!json && !rc) rc = flush_readonly_stdout(&broken_pipe, err);
     if (!rc && incomplete) rc = fail(err, "some instance records could not be read");
     return rc;
 }
