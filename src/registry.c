@@ -116,10 +116,19 @@ static int open_instance(Store *s, const char *name, bool create, Error *err) {
 }
 
 static int acquire_state_lock(Store *s, int flock_op, bool create, Error *err) {
-    int flags = O_NOFOLLOW | O_CLOEXEC;
-    if (create) flags |= O_RDWR | O_CREAT;
-    else flags |= flock_op == LOCK_SH ? O_RDONLY : O_RDWR;
-    int fd = openat(s->root, "state.lock", flags, 0600);
+    int fd = -1;
+    if (create) {
+        /* Avoid macOS concurrent openat(..., O_CREAT) without O_EXCL returning spurious ENOENT. */
+        for (int tries = 0; tries < 4; ++tries) {
+            fd = openat(s->root, "state.lock", O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+            if (fd >= 0 || errno != ENOENT) break;
+            fd = openat(s->root, "state.lock", O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd >= 0 || errno != EEXIST) break;
+        }
+    } else {
+        int flags = O_NOFOLLOW | O_CLOEXEC | (flock_op == LOCK_SH ? O_RDONLY : O_RDWR);
+        fd = openat(s->root, "state.lock", flags);
+    }
     if (fd < 0) {
         if (!create && errno == ENOENT) return 1;
         return syserr(err, "open state lock");

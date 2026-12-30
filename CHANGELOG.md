@@ -10,6 +10,8 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Read-only commands (`list`, `info`, `log --path`, `prune --dry-run`) exit
   cleanly without `Broken pipe` errors when piped to a command that closes
   early.
+- Concurrent first-time `start` calls on macOS no longer fail sporadically with
+  `open state lock: No such file or directory`.
 
 ## [0.7.1] - 2026-12-29
 
