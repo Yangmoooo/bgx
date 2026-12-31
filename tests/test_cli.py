@@ -2651,6 +2651,57 @@ class BgxTest(unittest.TestCase):
         self.cli("stop", "live")
         self.cli("prune")
 
+    def test_pwd_updates_on_cwd_change_and_preserves_valid_logical_pwd(self):
+        dir_a = self.base / "dir-a"
+        dir_b = self.base / "dir-b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        link_a = self.base / "link-a"
+        link_a.symlink_to(dir_a)
+        code = "import os; print(os.getcwd()); print(os.environ.get('PWD', ''))"
+
+        # start -C updates stale caller PWD to the recorded directory.
+        caller_env = dict(self.env, PWD=str(self.cwd))
+        self.cli("start", "a", "-C", str(dir_a), "--", sys.executable, "-c", code,
+                 cwd=self.cwd, env=caller_env)
+        self.track("a")
+        self.wait_exited("a")
+        self.assertEqual(self.cli("log", "a").stdout.decode().splitlines(), [str(dir_a), str(dir_a)])
+
+        self.cli("start", "b", "-C", str(dir_b), "--", sys.executable, "-c", code,
+                 cwd=self.cwd, env=caller_env)
+        self.track("b")
+        self.wait_exited("b")
+        self.assertEqual(self.cli("log", "b").stdout.decode().splitlines(), [str(dir_b), str(dir_b)])
+
+        # Batch restart from another directory sets each task's PWD to its own cwd.
+        self.cli("restart", "a", "b", cwd=self.cwd, env=caller_env)
+        self.track("a")
+        self.track("b")
+        self.wait_exited("a")
+        self.wait_exited("b")
+        self.assertEqual(self.cli("log", "a").stdout.decode().splitlines(), [str(dir_a), str(dir_a)])
+        self.assertEqual(self.cli("log", "b").stdout.decode().splitlines(), [str(dir_b), str(dir_b)])
+
+        # Without -C, a valid logical symlink PWD matching '.' is preserved.
+        logical_env = dict(self.env, PWD=str(link_a))
+        self.cli("start", "sym", "--", sys.executable, "-c", code, cwd=link_a, env=logical_env)
+        self.track("sym")
+        self.wait_exited("sym")
+        self.assertEqual(self.cli("log", "sym").stdout.decode().splitlines(), [str(dir_a), str(link_a)])
+
+        # Stale or missing PWD without -C is synced to the actual working directory.
+        for label, extra_env in [
+            ("stale", dict(self.env, PWD=str(self.cwd))),
+            ("unset", {k: v for k, v in self.env.items() if k != "PWD"}),
+        ]:
+            self.cli("start", label, "--", sys.executable, "-c", code, cwd=dir_a, env=extra_env)
+            self.track(label)
+            self.wait_exited(label)
+            self.assertEqual(self.cli("log", label).stdout.decode().splitlines(), [str(dir_a), str(dir_a)])
+
+        self.cli("prune")
+
     def test_start_replace_and_cwd_argument_validation_and_forwarding(self):
         for args in [
             ("start", "--replace", "--", TRUE),

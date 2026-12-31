@@ -337,6 +337,15 @@ static int stop_locked(Store *s, const char *name, Record *record, Error *err) {
     return store_save(s, record, err);
 }
 
+static int sync_pwd(const char *cwd, Error *err) {
+    const char *env_pwd = getenv("PWD");
+    struct stat cur, env;
+    if (env_pwd && env_pwd[0] == '/' && !stat(".", &cur) && !stat(env_pwd, &env) &&
+        cur.st_dev == env.st_dev && cur.st_ino == env.st_ino)
+        return 0;
+    return setenv("PWD", cwd, 1) ? syserr(err, "update PWD") : 0;
+}
+
 static int start_locked(Store *s, const char *name, Record *record, bool replace,
                         const char *target_cwd, int argc, char **argv, Error *err) {
     if (record->name) {
@@ -351,7 +360,8 @@ static int start_locked(Store *s, const char *name, Record *record, bool replace
     if (target_cwd && chdir(target_cwd)) return syserr(err, "enter working directory");
     char *cwd = getcwd(NULL, 0);
     if (!cwd) return syserr(err, "get working directory");
-    int rc = record->name ? store_remove(s, name, err) : 0;
+    int rc = sync_pwd(cwd, err);
+    if (!rc && record->name) rc = store_remove(s, name, err);
     if (!rc) rc = launch_task(s, name, argv, argc, cwd, err);
     free(cwd);
     return rc;

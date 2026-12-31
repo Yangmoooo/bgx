@@ -12,6 +12,8 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   early.
 - Concurrent first-time `start` calls on macOS no longer fail sporadically with
   `open state lock: No such file or directory`.
+- `start -C/--cwd` and `restart` now update `PWD` to match the task's working
+  directory instead of inheriting a stale caller `PWD`.
 
 ## [0.7.1] - 2026-12-29
 
