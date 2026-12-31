@@ -14,6 +14,8 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `open state lock: No such file or directory`.
 - `start -C/--cwd` and `restart` now update `PWD` to match the task's working
   directory instead of inheriting a stale caller `PWD`.
+- Relative `XDG_STATE_HOME` values are now ignored per the XDG Base Directory
+  specification, falling back to `$HOME/.local/state/bgx`.
 
 ## [0.7.1] - 2026-12-29
 

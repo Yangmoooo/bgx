@@ -159,7 +159,7 @@ int store_open(Store *s, StoreMode mode, Error *err) {
     if (base && *base) s->path = strdup(base);
     else {
         base = getenv("XDG_STATE_HOME");
-        if (base && *base) s->path = join_path(base, "bgx", err);
+        if (base && base[0] == '/') s->path = join_path(base, "bgx", err);
         else {
             base = getenv("HOME");
             if (!base || !*base) {

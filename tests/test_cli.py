@@ -2369,6 +2369,10 @@ class BgxTest(unittest.TestCase):
         env["XDG_STATE_HOME"] = str(self.base / "xdg")
         self.cli("start", "quick", "--", "/bin/echo", "ok", env=env)
         self.assertTrue((self.base / "xdg" / "bgx" / "instances" / "quick" / "meta.json").exists())
+        env["XDG_STATE_HOME"] = "relative-xdg"
+        self.cli("start", "rel", "--", "/bin/echo", "ok", env=env)
+        self.assertFalse((self.cwd / "relative-xdg").exists())
+        self.assertTrue((self.base / "home" / ".local/state/bgx/instances/rel/meta.json").exists())
         env.pop("XDG_STATE_HOME")
         self.cli("start", "quick", "--", "/bin/echo", "ok", env=env)
         self.assertTrue((self.base / "home" / ".local/state/bgx/instances/quick/meta.json").exists())
