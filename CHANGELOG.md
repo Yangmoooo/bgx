@@ -5,6 +5,8 @@ and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.2] - 2027-01-03
+
 ### Fixed
 
 - Read-only commands (`list`, `info`, `log --path`, `prune --dry-run`) exit
